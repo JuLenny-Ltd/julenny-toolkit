@@ -34,7 +34,7 @@ try {
     & npm install --no-save esbuild postject; if ($LASTEXITCODE -ne 0) { throw "npm install failed" }
 
     Write-Host "2/5  Bundling ESM TypeScript -> single CommonJS file..."
-    & npx esbuild src/index.ts --bundle --platform=node --format=cjs --target=node20 --outfile="$bundle"
+    & npx esbuild src/index.ts --bundle --platform=node --format=cjs --target=node24 --outfile="$bundle"
     if ($LASTEXITCODE -ne 0) { throw "esbuild bundle failed" }
 
     Write-Host "3/5  Writing SEA config + generating the blob..."

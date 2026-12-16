@@ -113,6 +113,14 @@ for ((i = 0; i < MY_INPUT_COUNT; i++)); do
     fi
     echo "============================================================"
 
+    # A stated value limit (statedValueLimit on the input, an unsigned field) is said in
+    # advance. Nothing reads or counts the data against it.
+    LIMIT="$(echo "$MY_INPUTS_JSON" | jq -r --argjson i "$i" \
+        '.[$i].statedValueLimit | select(type == "number" and . > 0 and . == floor) | tostring')"
+    if [[ -n "$LIMIT" ]]; then
+        info "This function is limited to $LIMIT values per side."
+    fi
+
     # The itemized result's layout (encoding plaintext-party-tag): which side's table the result
     # comes back in. The permission's "who sees the result" already settles it, so it is
     # written and sent here, never asked: a person could only get it wrong.

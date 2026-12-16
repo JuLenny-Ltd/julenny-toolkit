@@ -37,13 +37,23 @@
 
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod';
-import { readFile, writeFile, stat } from 'node:fs/promises';
-import { createReadStream } from 'node:fs';
+import { readFile, writeFile, stat, unlink } from 'node:fs/promises';
+import { createHash, randomBytes } from 'node:crypto';
 import { JulennyApiClient } from '../api-client.js';
 import { runCli } from './lib/cli.js';
 import { resolveInWorkdir } from './lib/paths.js';
 import { promotePendingColumns } from './lib/columns.js';
 import { runRecipe, verifyFunctionDefSignature } from './lib/recipe.js';
+import { verifySummary, type VerifyResult } from './lib/verify-summary.js';
+import {
+  ROTATION_ORDER, rotationRounds, planRotation, howToMake,
+  type KeysetupRole, type ManifestEntry, type RotationParam,
+} from './lib/rotation-plan.js';
+import {
+  transfers, replyForTransfer, transferView, transferWaitMs, waitForTransfer, runningSummary,
+  downloadToFile, sha256OfFile, sha256HexOrUndefined, byteCountOrUndefined,
+  TransferIntegrityError, type ProgressSink, type TransferControl,
+} from './lib/transfers.js';
 
 const ok = (obj: Record<string, unknown>) => ({
   content: [{ type: 'text' as const, text: JSON.stringify({ ok: true, ...obj }, null, 2) }],
@@ -156,7 +166,9 @@ export function registerPipelineTools(server: McpServer, api: JulennyApiClient) 
   // verb the connector would have no way through the function.
   server.tool(
     'send_result_side',
-    "Joint Record Overlap for Large Datasets (Itemized) only, for the partner: sends which side's layout the result comes back in. It is worked out from the permission's 'who sees the result', so there is nothing to choose or ask. next_step says when to call it.",
+    "Joint Record Overlap for Large Datasets (Itemized) only. Provides the function's result-side input: which side's layout the result comes back in. "
+      + "Call it whenever next_step names it: on the side that owns that input, and in a solo self-test, where you own every input. "
+      + "It is worked out from the permission's 'who sees the result', so there is nothing to choose or ask.",
     {
       permissionId: z.string().describe('Permission id'),
     },
@@ -445,9 +457,22 @@ export function registerPipelineTools(server: McpServer, api: JulennyApiClient) 
     + 'Use it before a run on a collaboration that has been idle, after a function or its rule list changed, or whenever a run fails '
     + 'for no visible reason. Compares checksums; a key that differs is stale, not corrupt, and is replaced. '
     + 'Returns which keys were checked and what happened to each, never key bytes. '
-    + 'It cannot check your secret share or signing key: those exist only on your machine, which is the point of them.',
+    + 'If you saved the keys under your own file names (for example the files you passed to publish_final_keys), pass them in `files` '
+    + "so those are checked; otherwise the scripts' names inside `dir` are assumed. "
+    + 'It cannot check your secret share or signing key: those exist only on your machine, which is the point of them. '
+    + 'Downloads run in the background: if they are not finished within about 20 seconds the reply carries a transferId instead; '
+    + "then call transfer_status with it until it is done (its result is this verb's result), and do not call this verb again meanwhile (a repeat call joins the same transfer).",
     {
       permissionId: z.string().describe('Permission id'),
+      files: z.object({
+        joint_public_key: z.string().optional(),
+        joint_relin_key: z.string().optional(),
+        eval_sum_key: z.string().optional(),
+        rotation: z.string().optional(),
+      }).optional().describe(
+        'Workdir-relative file of each key you hold under your own name, by key type. A key given here is checked (and repaired) at '
+        + "that path instead of the scripts' name inside `dir`.",
+      ),
       dir: z.string().optional().describe(
         "Workdir-relative folder holding the key files. Defaults to the collaboration's own "
         + "'collabs/<jointKeyId>/keys' when jointKeyId is given, otherwise 'keys'.",
@@ -459,7 +484,7 @@ export function registerPipelineTools(server: McpServer, api: JulennyApiClient) 
         'Re-download anything missing or stale (default true). Pass false to report without touching any file.',
       ),
     },
-    async (p) => {
+    async (p, extra) => {
       try {
         // The scripts keep keys in collabs/<jointKeyId>/keys inside the same
         // working folder. That folder is shared, so verifying the scripts'
@@ -483,18 +508,35 @@ export function registerPipelineTools(server: McpServer, api: JulennyApiClient) 
         };
         const entries = Object.entries(manifest.keys ?? {});
         if (entries.length === 0) {
+          // Keysetup complete with no keys listed: both final keys are submitted and the
+          // platform is still registering them, which takes a minute or two.
+          const registering = manifest.keysetupState === 'complete';
           return ok({
             permissionId: p.permissionId,
             keysetupState: manifest.keysetupState,
             checked: 0,
-            summary: 'The platform holds no final keys for this permission yet, so there is nothing to check. '
-              + 'Finish keysetup first.',
+            summary: registering
+              ? 'Both companies have submitted their final keys, and the platform is still registering them, so there '
+                + 'is nothing to check yet. This takes a minute or two: call wait_for_partner, then verify_keys again. '
+                + 'Do not redo any key-setup round.'
+              : 'The platform holds no final keys for this permission yet, so there is nothing to check. '
+                + 'Finish keysetup first.',
           });
         }
 
-        const results: Array<{ key: string; status: string; note?: string }> = [];
+        // Results keep the manifest's order; a key to re-download holds its place until the
+        // download has run.
+        const results: Array<VerifyResult | null> = [];
+        const toFetch: Array<{
+          index: number; keyType: string; url: string; localPath: string; fileName: string;
+          checkedAt: 'given' | 'default'; wasMissing: boolean; sha256Hex: string; sizeBytes?: number;
+        }> = [];
         for (const [keyType, entry] of entries) {
-          const fileName = `${dir}/${FILE_FOR_KEY_TYPE[keyType] ?? `${keyType}.bin`}`;
+          // A file the caller named wins: an agent keeps keys under names of its own choosing,
+          // and checking the scripts' names instead reported its real keys as missing.
+          const given = (p.files as Record<string, string | undefined> | undefined)?.[keyType];
+          const fileName = given ?? `${dir}/${FILE_FOR_KEY_TYPE[keyType] ?? `${keyType}.bin`}`;
+          const checkedAt = given ? 'given' : 'default';
           const localPath = resolveInWorkdir(fileName);
           let localSha: string | undefined;
           try {
@@ -508,14 +550,15 @@ export function registerPipelineTools(server: McpServer, api: JulennyApiClient) 
             // check happened: a false "verified" is worse than an honest "cannot tell".
             results.push({
               key: keyType,
+              checkedAt,
               status: localSha ? 'present-unverifiable' : 'missing-unverifiable',
               note: 'The platform holds no checksum for this key, so it cannot be compared.',
             });
             continue;
           }
 
-          if (localSha === entry.sha256Hex) {
-            results.push({ key: keyType, status: 'ok' });
+          if (localSha === entry.sha256Hex.toLowerCase()) {
+            results.push({ key: keyType, checkedAt, status: 'ok' });
             continue;
           }
 
@@ -523,6 +566,7 @@ export function registerPipelineTools(server: McpServer, api: JulennyApiClient) 
           if (!repair || !entry.downloadUrl) {
             results.push({
               key: keyType,
+              checkedAt,
               status: wasMissing ? 'missing' : 'stale',
               note: wasMissing
                 ? `Not found at '${fileName}'.`
@@ -531,30 +575,75 @@ export function registerPipelineTools(server: McpServer, api: JulennyApiClient) 
             continue;
           }
 
-          const bytes = await api.getBytesFromUrl(entry.downloadUrl);
-          await writeFile(localPath, bytes);
-          const after = await sha256OfFile(localPath);
-          results.push({
-            key: keyType,
-            // Verify what was just written. A download that silently truncates would
-            // otherwise be recorded as a repair and leave the same broken run behind.
-            status: after === entry.sha256Hex ? (wasMissing ? 'downloaded' : 'replaced') : 'download-mismatch',
-            note: after === entry.sha256Hex
-              ? `Written to '${fileName}'.`
-              : 'The downloaded file does not match the expected checksum. Do not run with it; try again.',
+          toFetch.push({
+            index: results.length, keyType, url: entry.downloadUrl, localPath, fileName, checkedAt, wasMissing,
+            sha256Hex: entry.sha256Hex.toLowerCase(), sizeBytes: byteCountOrUndefined(entry.sizeBytes),
           });
+          results.push(null);
         }
 
-        const bad = results.filter(r => ['stale', 'missing', 'download-mismatch'].includes(r.status));
-        return ok({
-          permissionId: p.permissionId,
-          keysetupState: manifest.keysetupState,
-          rotationIndexCount: manifest.rotation?.indices?.length ?? null,
-          results,
-          summary: bad.length === 0
-            ? 'Every public key on this machine matches the platform.'
-            : `${bad.length} key(s) need attention. TELL THE USER which ones and what the note says.`,
-        });
+        const answer = () => {
+          const final = results.filter((r): r is VerifyResult => r !== null);
+          return {
+            permissionId: p.permissionId,
+            keysetupState: manifest.keysetupState,
+            rotationIndexCount: manifest.rotation?.indices?.length ?? null,
+            results: final,
+            summary: verifySummary(final),
+          };
+        };
+        if (toFetch.length === 0) return ok(answer());
+
+        // The downloads (a sum key can be gigabytes) run as one background transfer. Each is
+        // streamed to disk and checked against the manifest's checksum and size before it
+        // replaces the local file, so a damaged download never takes the key's name.
+        const bytesTotal = toFetch.every((f) => f.sizeBytes !== undefined)
+          ? toFetch.reduce((n, f) => n + (f.sizeBytes ?? 0), 0)
+          : null;
+        const targets = toFetch.map((f) => f.localPath);
+        const { transfer } = transfers.startOrJoin(
+          `verify-keys:${p.permissionId}:${[...targets].sort().join('|')}`,
+          {
+            kind: 'download', verb: 'verify_keys', permissionId: p.permissionId,
+            keyType: toFetch.map((f) => f.keyType).join(','), path: targets.join(', '),
+            bytesTotal,
+          },
+          async (ctl) => {
+            let doneBefore = 0;
+            for (const f of toFetch) {
+              let status: VerifyResult['status'];
+              let note: string;
+              try {
+                const r = await downloadToFile({
+                  url: f.url, out: f.localPath, expectedSha256: f.sha256Hex, expectedSize: f.sizeBytes,
+                  onProgress: (n) => ctl.progress(doneBefore + n),
+                });
+                doneBefore += r.bytes;
+                if (toFetch.length === 1) ctl.setSha256(r.sha256);
+                if (r.alreadyPresent) {
+                  // The file already held the key (it changed between the check and now):
+                  // nothing was written, so do not say it was.
+                  results[f.index] = { key: f.keyType, checkedAt: f.checkedAt, status: 'ok' };
+                  ctl.progress(doneBefore);
+                  continue;
+                }
+                status = f.wasMissing ? 'downloaded' : 'replaced';
+                note = `Written to '${f.fileName}'.`;
+              } catch (e) {
+                // A download that does not match is reported per key, as before; any other
+                // failure (the link, the network) fails the whole check.
+                if (!(e instanceof TransferIntegrityError)) throw e;
+                doneBefore += f.sizeBytes ?? 0;
+                status = 'download-mismatch';
+                note = 'The downloaded file does not match the expected checksum. Do not run with it; try again.';
+              }
+              ctl.progress(doneBefore);
+              results[f.index] = { key: f.keyType, checkedAt: f.checkedAt, status, note };
+            }
+            return answer();
+          },
+        );
+        return await replyForTransfer(transfer, extra as ProgressSink);
       } catch (e) {
         return fail(e instanceof Error ? e.message : 'verify_keys failed');
       }
@@ -607,26 +696,41 @@ export function registerPipelineTools(server: McpServer, api: JulennyApiClient) 
   // only exists after the upload-url step (a pre-wrapped envelope can't reference it).
   const INLINE_THRESHOLD_BYTES = 15 * 1024 * 1024;
 
-  // sha256 of a file, by streaming. Key material runs to hundreds of megabytes - a
-  // rotation key of 320MB is ordinary - and there is no reason to hold one whole.
-  async function sha256OfFile(path: string): Promise<string> {
-    const { createHash } = await import('node:crypto');
-    return new Promise<string>((resolve, reject) => {
-      const h = createHash('sha256');
-      const rs = createReadStream(path);
-      rs.on('data', (c) => h.update(c));
-      rs.on('end', () => resolve(h.digest('hex')));
-      rs.on('error', reject);
-    });
-  }
+  // A payload at or above the inline threshold is sent by reference, and such a payload can
+  // run to gigabytes, so its publish runs as a background transfer (lib/transfers.ts). The
+  // dedupe key is the message itself: a second publish of the same round while one is
+  // running joins it. A publish that has finished is not reused: if the platform lost or
+  // reset the message since (a keysetup restart), only sending it again registers it.
+  const publishKey = (permissionId: string, round: number, messageType: string) =>
+    `publish-message:${permissionId}:${round}:${messageType}`;
+
+  // A working file for one run of a verb. Publishes now keep running after the verb returns,
+  // so two of them (two permissions, or a restart beside a run still going) can overlap: a
+  // fixed name would let one overwrite the other's envelope before it is registered. The
+  // file is removed once used.
+  const workFile = (permissionId: string, what: string) =>
+    resolveInWorkdir(`${what}-${permissionId}-${randomBytes(4).toString('hex')}.json`);
+  const removeQuietly = (path: string) => unlink(path).catch(() => { /* already gone */ });
 
   // One keysetup message: wrap (inline or by reference), upload if large, register.
   // Shared by publish_keysetup_message and publish_rotation_key so the two cannot drift.
+  // `ctl`, when given, receives the upload's progress and the payload's sha256.
   async function publishMessage(
     permissionId: string, round: number, messageType: string,
-    payloadPath: string, signingPath: string,
+    payloadPath: string, signingPath: string, ctl?: TransferControl,
   ): Promise<{ ok: true; objectKey: string; mode: string; message?: unknown } | { ok: false; error: string }> {
-    const envPath = resolveInWorkdir(`ks-msg-${messageType}-${round}.envelope.json`);
+    const envPath = workFile(permissionId, `ks-msg-${messageType}-${round}-envelope`);
+    try {
+      return await publishMessageVia(envPath, permissionId, round, messageType, payloadPath, signingPath, ctl);
+    } finally {
+      await removeQuietly(envPath);
+    }
+  }
+
+  async function publishMessageVia(
+    envPath: string, permissionId: string, round: number, messageType: string,
+    payloadPath: string, signingPath: string, ctl?: TransferControl,
+  ): Promise<{ ok: true; objectKey: string; mode: string; message?: unknown } | { ok: false; error: string }> {
     const size = (await stat(payloadPath)).size;
     const common = [
       '--secret-key', signingPath,
@@ -656,16 +760,24 @@ export function registerPipelineTools(server: McpServer, api: JulennyApiClient) 
       // 320MB rotation key cost about a gigabyte of churn before the first byte
       // went out. That stall, not the network, is what ran the call past the
       // client's timeout.
+      // The payload is hashed from the same chunks as they go out, so the file is read once.
+      const hash = createHash('sha256');
+      let sent = 0;
       await api.putSignedUrlFromFile(
         uploadUrl, payloadPath, 'application/octet-stream',
         urlResp.contentLengthRange as string | undefined,
+        (bytesDone, chunk) => { hash.update(chunk); sent = bytesDone; ctl?.progress(bytesDone); },
       );
+      if (sent !== size) {
+        return { ok: false, error: `the upload sent ${sent} of ${size} bytes; publish the message again` };
+      }
       // Sign a digest of the payload too. The platform keeps it and serves it in the key
       // manifest, which is how a client later tells a stale local key from a current one.
       // Done HERE rather than in each caller so every reference-mode message carries one,
       // the combined rotation key included - that being the key most likely to go stale
       // and the hardest to detect without it.
-      const sha256Hex = await sha256OfFile(payloadPath);
+      const sha256Hex = hash.digest('hex');
+      ctl?.setSha256(sha256Hex);
       const r = await runCli([
         'crypto', 'wrap-envelope',
         '--object-key', objectKey,
@@ -685,7 +797,8 @@ export function registerPipelineTools(server: McpServer, api: JulennyApiClient) 
 
   server.tool(
     'publish_keysetup_message',
-    'Publish a signed keysetup key-exchange message. Size-aware: small payloads are signed inline; large payloads are uploaded to object storage and signed BY REFERENCE so the registered envelope stays small (mirrors the scripts wrap_and_upload). Encrypted key material only; returns the objectKey/status, no secrets.',
+    'Publish a signed keysetup key-exchange message. Size-aware: small payloads are signed inline; large payloads are uploaded to object storage and signed BY REFERENCE so the registered envelope stays small (mirrors the scripts wrap_and_upload). Encrypted key material only; returns the objectKey/status, no secrets. '
+      + "A large payload is sent in the background: if it is not finished within about 20 seconds the reply carries a transferId instead; then call transfer_status with it until it is done, and do not call this verb again (a repeat call joins the same transfer).",
     {
       permissionId: z.string().describe('Permission id this message belongs to'),
       payload: z.string().describe('Workdir-relative raw share/payload file name'),
@@ -693,14 +806,31 @@ export function registerPipelineTools(server: McpServer, api: JulennyApiClient) 
       round: z.number().int().positive().describe('Manifest round number'),
       messageType: z.string().describe('Keysetup message type (e.g. pk-share, relin-round1, sum-round1)'),
     },
-    async (p) => {
+    async (p, extra) => {
       try {
-        const r = await publishMessage(
-          p.permissionId, p.round, p.messageType,
-          resolveInWorkdir(p.payload), resolveInWorkdir(p.signingKey),
+        const payloadPath = resolveInWorkdir(p.payload);
+        const signingPath = resolveInWorkdir(p.signingKey);
+        const answer = (r: { objectKey: string; mode: string; message?: unknown }) =>
+          ({ objectKey: r.objectKey, mode: r.mode, messageType: p.messageType, message: r.message });
+        const { size } = await stat(payloadPath);
+        if (size < INLINE_THRESHOLD_BYTES) {
+          const r = await publishMessage(p.permissionId, p.round, p.messageType, payloadPath, signingPath);
+          if (!r.ok) return fail(r.error);
+          return ok(answer(r));
+        }
+        const { transfer } = transfers.startOrJoin(
+          publishKey(p.permissionId, p.round, p.messageType),
+          {
+            kind: 'upload', verb: 'publish_keysetup_message', permissionId: p.permissionId,
+            messageType: p.messageType, path: payloadPath, bytesTotal: size,
+          },
+          async (ctl) => {
+            const r = await publishMessage(p.permissionId, p.round, p.messageType, payloadPath, signingPath, ctl);
+            if (!r.ok) throw new Error(r.error);
+            return answer(r);
+          },
         );
-        if (!r.ok) return fail(r.error);
-        return ok({ objectKey: r.objectKey, mode: r.mode, messageType: p.messageType, message: r.message });
+        return await replyForTransfer(transfer, extra as ProgressSink);
       } catch (e) {
         return fail(e instanceof Error ? e.message : 'publish_keysetup_message failed');
       }
@@ -715,13 +845,15 @@ export function registerPipelineTools(server: McpServer, api: JulennyApiClient) 
   // material only; returns the path + mode, never secrets.
   server.tool(
     'download_keysetup_message',
-    "Download a peer's signed keysetup message payload to a workdir file (GET /keysetup/messages?from=peer, select by messageType; handles inline base64 or an object-storage signed URL). Mirrors the scripts' download_peer_share. Returns the output path + mode, never secrets.",
+    "Download a peer's signed keysetup message payload to a workdir file (GET /keysetup/messages?from=peer, select by messageType; handles inline base64 or an object-storage signed URL). Mirrors the scripts' download_peer_share. Returns the output path + mode, never secrets. "
+      + 'A large payload is streamed to disk and checked against the checksum and size the sender signed; if the file is already there with that checksum nothing is downloaded. '
+      + "If the download is not finished within about 20 seconds the reply carries a transferId instead: the peer's message IS on the platform and is still arriving. Call transfer_status with it until it is done, and do not call this verb again (a repeat call joins the same transfer).",
     {
       permissionId: z.string().describe('Permission id'),
       messageType: z.string().describe('Peer message type to fetch (e.g. pk-share, relin-round1-continue, relin-round2, sum-round1-continue)'),
       output: z.string().describe('Workdir-relative file name to write the payload to'),
     },
-    async (p) => {
+    async (p, extra) => {
       try {
         const data = await api.get(
           `/api/fhe-permissions/${p.permissionId}/keysetup/messages?from=peer`,
@@ -732,20 +864,98 @@ export function registerPipelineTools(server: McpServer, api: JulennyApiClient) 
         const out = resolveInWorkdir(p.output);
         const b64 = msg.payloadB64 as string | undefined;
         const url = msg.downloadUrl as string | undefined;
+        // The message, not only the file name, identifies a download: two messages fetched to
+        // one name must never be taken for each other, and a file still being written by
+        // another download is not written over.
+        const dedupeKey = `download:${p.permissionId}:${p.messageType}:${out}`;
+        const busy = transfers.runningDownloadTo(out);
+        if (busy && (b64 || busy.dedupeKey !== dedupeKey)) {
+          return fail(
+            `Another download (${busy.messageType ?? busy.verb}) is still writing '${p.output}'. `
+            + `Wait for it with transfer_status(transferId=${busy.id}), or download this message to another file name.`,
+          );
+        }
         if (b64) {
           await writeFile(out, Buffer.from(b64, 'base64'));
           return ok({ output: out, mode: 'inline', messageType: p.messageType });
         }
         if (url) {
-          const resp = await fetch(url);
-          if (!resp.ok) return fail(`object-storage GET failed: HTTP ${resp.status}`);
-          const buf = Buffer.from(await resp.arrayBuffer());
-          await writeFile(out, buf);
-          return ok({ output: out, mode: 'objectStorage', bytes: buf.length, messageType: p.messageType });
+          // The sender signed the payload's digest and size; the platform lists both. The
+          // digest is absent when the sender gave none, and then only the size is checked.
+          const expectedSha256 = sha256HexOrUndefined(msg.payloadSha256Hex);
+          const expectedSize = byteCountOrUndefined(msg.payloadSizeBytes);
+          const { transfer } = transfers.startOrJoin(
+            dedupeKey,
+            {
+              kind: 'download', verb: 'download_keysetup_message', permissionId: p.permissionId,
+              messageType: p.messageType, path: out, bytesTotal: expectedSize ?? null,
+            },
+            async (ctl) => {
+              const r = await downloadToFile({
+                url, out, expectedSha256, expectedSize,
+                onProgress: ctl.progress, onTotal: ctl.setTotal,
+              });
+              ctl.setTotal(r.bytes);
+              ctl.progress(r.bytes);
+              ctl.setSha256(r.sha256);
+              return {
+                output: out, mode: 'objectStorage', bytes: r.bytes, messageType: p.messageType,
+                ...(r.alreadyPresent ? { alreadyPresent: true } : {}),
+              };
+            },
+          );
+          return await replyForTransfer(transfer, extra as ProgressSink);
         }
         return fail(`peer '${p.messageType}' message has neither payloadB64 nor downloadUrl`);
       } catch (e) {
         return fail(e instanceof Error ? e.message : 'download_keysetup_message failed');
+      }
+    },
+  );
+
+  // ---- transfer_status (the long transfers of this connector process) ----
+  // The verbs that move large files answer with a transferId when the transfer outlasts their
+  // short wait window; this reports it. Bytes, states and steps only (transferView is the
+  // allowlist), plus the starting verb's own answer once the transfer is done.
+  server.tool(
+    'transfer_status',
+    'Report a background transfer started by publish_keysetup_message, download_keysetup_message, publish_final_keys, publish_rotation_key or verify_keys: '
+      + 'state (running, done or failed), bytes done and total, percent, the sha256 when done, the error when failed, the output file of a download, '
+      + "and, when done, the starting verb's own result. With a transferId it waits up to about 20 seconds for a running transfer to finish before answering. "
+      + 'Without one it lists the transfers of this connector session, optionally for one permission. '
+      + 'While a transfer is running, call this again; do not call the starting verb again. A timeout is not missing data.',
+    {
+      transferId: z.string().optional().describe('The transferId a verb returned. Omit to list transfers.'),
+      permissionId: z.string().optional().describe('When listing, only the transfers of this permission.'),
+    },
+    async (p, extra) => {
+      try {
+        if (!p.transferId) {
+          const list = transfers.list({ permissionId: p.permissionId });
+          const running = list.filter((t) => t.state === 'running').length;
+          return ok({
+            transfers: list.map((t) => transferView(t, { withResult: true })),
+            summary: list.length === 0
+              ? 'No transfers in this connector session. Transfers do not survive a restart of the connector; call the verb again, and a finished download is recognised by its checksum and not repeated.'
+              : running > 0
+                ? `${running} transfer(s) still running. Call transfer_status with a transferId until each reports done; do not start them again.`
+                : 'No transfer is running.',
+          });
+        }
+        const t = transfers.get(p.transferId);
+        if (!t) {
+          return fail('No transfer with that id in this connector session. Transfers do not survive a restart of the connector: '
+            + 'call the verb again; a finished download is recognised by its checksum and not repeated.');
+        }
+        await waitForTransfer(t, transferWaitMs(), extra as ProgressSink);
+        const summary = t.state === 'done'
+          ? `The transfer is done. \`result\` is what ${t.verb} returns.`
+          : t.state === 'failed'
+            ? `The transfer failed. Call ${t.verb} again to restart it.`
+            : `Still running. ${runningSummary(t)}`;
+        return ok({ ...transferView(t, { withResult: true }), summary });
+      } catch (e) {
+        return fail(e instanceof Error ? e.message : 'transfer_status failed');
       }
     },
   );
@@ -767,7 +977,8 @@ export function registerPipelineTools(server: McpServer, api: JulennyApiClient) 
   // PUTs the blob, and registers the supplied envelope.
   server.tool(
     'publish_final_keys',
-    'Publish the final joint keys: per keyType upload the blob to object storage (collecting objectKey + sha256), then build, SIGN, and register the final-keys envelope. The envelope must reference the objectKeys, so this verb signs it itself AFTER upload (like the scripts). Encrypted key material only; returns objectKeys + state, no secrets.',
+    'Publish the final joint keys: per keyType upload the blob to object storage (collecting objectKey + sha256), then build, SIGN, and register the final-keys envelope. The envelope must reference the objectKeys, so this verb signs it itself AFTER upload (like the scripts). Encrypted key material only; returns objectKeys + state, no secrets. '
+      + 'Runs in the background: if it is not finished within about 20 seconds the reply carries a transferId instead; then call transfer_status with it until it is done (its result is this verb\'s result), and do not call this verb again (a repeat call joins the same transfer).',
     {
       permissionId: z.string().describe('Permission id'),
       signingKey: z.string().describe('Workdir-relative Ed25519 signing-secret file name (signs the final-keys envelope)'),
@@ -776,69 +987,93 @@ export function registerPipelineTools(server: McpServer, api: JulennyApiClient) 
         file: z.string().describe('Workdir-relative key blob file name to PUT'),
       })).min(1).describe('Final key blobs to upload, one per keyType'),
     },
-    async (p) => {
+    async (p, extra) => {
       try {
-        const { createHash } = await import('node:crypto');
-        const uploaded: { keyType: string; objectKey: string; sha256Hex: string }[] = [];
-        for (const k of p.keys) {
-          // Hash by streaming rather than buffering: the eval-sum key is ~71MB and
-          // there is no reason to hold it whole.
-          const keyPath = resolveInWorkdir(k.file);
-          const sha256Hex = await new Promise<string>((resolve, reject) => {
-            const h = createHash('sha256');
-            const rs = createReadStream(keyPath);
-            rs.on('data', (c) => h.update(c));
-            rs.on('end', () => resolve(h.digest('hex')));
-            rs.on('error', reject);
-          });
-          // Send the digest and let the platform say whether it already holds this key.
-          // These keys belong to the COLLABORATION and never change, so each new
-          // permission in one collaboration was re-sending identical bytes - the sum key
-          // alone is ~71MB. When the answer is alreadyStored there is nothing to upload
-          // and the existing object is registered instead.
-          const { size: keyBytes } = await stat(keyPath);
-          const urlResp = await api.post(
-            `/api/fhe-permissions/${p.permissionId}/keysetup/final-keys/upload-url`,
-            // The platform signs the link for exactly this many bytes, so it has to be told.
-            { keyType: k.keyType, sha256Hex, declaredBytes: keyBytes },
-          ) as Record<string, unknown>;
-          const uploadUrl = urlResp.uploadUrl as string | undefined;
-          const objectKey = urlResp.objectKey as string | undefined;
-          const alreadyStored = urlResp.alreadyStored === true;
-          if (!objectKey) {
-            return fail(`upload-url for ${k.keyType} did not return an objectKey`);
-          }
-          if (alreadyStored) {
+        const keys = await Promise.all(p.keys.map(async (k) => {
+          const path = resolveInWorkdir(k.file);
+          return { keyType: k.keyType, path, size: (await stat(path)).size };
+        }));
+        const signingPath = resolveInWorkdir(p.signingKey);
+        const totalBytes = keys.reduce((n, k) => n + k.size, 0);
+
+        // Everything after this point can take minutes for a large sum key, so it runs as one
+        // background transfer: hash, ask for the link, send, then sign and register.
+        const run = async (ctl: TransferControl) => {
+          const uploaded: { keyType: string; objectKey: string; sha256Hex: string }[] = [];
+          let doneBefore = 0;   // bytes of the keys already handled
+          for (const k of keys) {
+            // Hashed BEFORE asking for the link, because the platform answers that request
+            // with alreadyStored when it holds this exact key. Streamed: the key can be
+            // gigabytes and there is no reason to hold it whole.
+            const sha256Hex = await sha256OfFile(k.path);
+            // Send the digest and let the platform say whether it already holds this key.
+            // These keys belong to the COLLABORATION and never change, so each new
+            // permission in one collaboration would otherwise re-send identical bytes.
+            // When the answer is alreadyStored there is nothing to upload and the existing
+            // object is registered instead.
+            const urlResp = await api.post(
+              `/api/fhe-permissions/${p.permissionId}/keysetup/final-keys/upload-url`,
+              // The platform signs the link for exactly this many bytes, so it has to be told.
+              { keyType: k.keyType, sha256Hex, declaredBytes: k.size },
+            ) as Record<string, unknown>;
+            const uploadUrl = urlResp.uploadUrl as string | undefined;
+            const objectKey = urlResp.objectKey as string | undefined;
+            const alreadyStored = urlResp.alreadyStored === true;
+            if (!objectKey) {
+              throw new Error(`upload-url for ${k.keyType} did not return an objectKey`);
+            }
+            if (!alreadyStored) {
+              if (!uploadUrl) {
+                throw new Error(`upload-url for ${k.keyType} did not return uploadUrl + objectKey`);
+              }
+              await api.putSignedUrlFromFile(
+                uploadUrl, k.path, 'application/octet-stream',
+                urlResp.contentLengthRange as string | undefined,
+                (bytesDone) => ctl.progress(doneBefore + bytesDone),
+              );
+            }
             uploaded.push({ keyType: k.keyType, objectKey, sha256Hex });
-            continue;
+            doneBefore += k.size;
+            ctl.progress(doneBefore);
+            if (keys.length === 1) ctl.setSha256(sha256Hex);
           }
-          if (!uploadUrl) {
-            return fail(`upload-url for ${k.keyType} did not return uploadUrl + objectKey`);
+          // Build the to-sign, sign with the toolkit (it extracts the fields and signs
+          // a canonical form, so JSON formatting here is irrelevant), then register it.
+          const toSign = { keys: uploaded, permissionId: p.permissionId, timestamp: new Date().toISOString() };
+          // Names of this run's own: another publish_final_keys may be running beside it.
+          const toSignPath = workFile(p.permissionId, 'final-keys-to-sign');
+          const signedPath = workFile(p.permissionId, 'final-keys-signed');
+          let envelope: unknown;
+          try {
+            await writeFile(toSignPath, JSON.stringify(toSign));
+            const r = await runCli(['crypto', 'wrap-final-keys-envelope',
+              '--to-sign', toSignPath,
+              '--secret-key', signingPath,
+              '--output', signedPath]);
+            if (!r.ok) throw new Error(`wrap-final-keys-envelope failed: ${r.error ?? 'unknown error'}`);
+            envelope = JSON.parse(await readFile(signedPath, 'utf8'));
+          } finally {
+            await Promise.all([removeQuietly(toSignPath), removeQuietly(signedPath)]);
           }
-          await api.putSignedUrlFromFile(
-            uploadUrl, keyPath, 'application/octet-stream',
-            urlResp.contentLengthRange as string | undefined,
-          );
-          uploaded.push({ keyType: k.keyType, objectKey, sha256Hex });
-        }
-        // Build the to-sign, sign with the toolkit (it extracts the fields and signs
-        // a canonical form, so JSON formatting here is irrelevant), then register it.
-        const toSign = { keys: uploaded, permissionId: p.permissionId, timestamp: new Date().toISOString() };
-        const toSignPath = resolveInWorkdir('final-keys-to-sign.json');
-        const signedPath = resolveInWorkdir('final-keys-signed.json');
-        await writeFile(toSignPath, JSON.stringify(toSign));
-        const r = await runCli(['crypto', 'wrap-final-keys-envelope',
-          '--to-sign', toSignPath,
-          '--secret-key', resolveInWorkdir(p.signingKey),
-          '--output', signedPath]);
-        if (!r.ok) return fail(`wrap-final-keys-envelope failed: ${r.error ?? 'unknown error'}`);
-        const envelope = JSON.parse(await readFile(signedPath, 'utf8'));
-        const regResp = await api.post(
-          `/api/fhe-permissions/${p.permissionId}/keysetup/final-keys`,
-          envelope,
-        ) as Record<string, unknown>;
-        const state = regResp.permissionState ?? regResp.state;
-        return ok({ objectKeys: uploaded.map((u) => ({ keyType: u.keyType, objectKey: u.objectKey })), state, message: regResp.message });
+          const regResp = await api.post(
+            `/api/fhe-permissions/${p.permissionId}/keysetup/final-keys`,
+            envelope,
+          ) as Record<string, unknown>;
+          const state = regResp.permissionState ?? regResp.state;
+          return { objectKeys: uploaded.map((u) => ({ keyType: u.keyType, objectKey: u.objectKey })), state, message: regResp.message };
+        };
+
+        const byType = [...keys].sort((a, b) => a.keyType.localeCompare(b.keyType));
+        const { transfer } = transfers.startOrJoin(
+          `publish-final-keys:${p.permissionId}:${byType.map((k) => `${k.keyType}=${k.path}`).join('|')}`,
+          {
+            kind: 'upload', verb: 'publish_final_keys', permissionId: p.permissionId,
+            keyType: keys.map((k) => k.keyType).join(','), path: keys.map((k) => k.path).join(', '),
+            bytesTotal: totalBytes,
+          },
+          run,
+        );
+        return await replyForTransfer(transfer, extra as ProgressSink);
       } catch (e) {
         return fail(e instanceof Error ? e.message : 'publish_final_keys failed');
       }
@@ -847,104 +1082,156 @@ export function registerPipelineTools(server: McpServer, api: JulennyApiClient) 
 
   // ---- publish_rotation_key ----
   // Rotation keys do NOT go through publish_final_keys (its keyType enum has no slot for
-  // them, by design). They are three keysetup messages instead. Getting that sequence
-  // right means knowing the message types AND the round numbers, which only appear in the
-  // manifest after rule_pairs is declared - so an agent could not discover it, and the
-  // only alternative on offer was to register the rotation key in the eval_sum_key slot,
-  // which the platform accepts and which silently produces a wrong answer. One verb.
+  // them, by design). They are three keysetup messages instead, and each one belongs to a
+  // KEYSETUP role: rotation-round1 to the lead, rotation-round1-continue to the main,
+  // rotation-combine to both, and the platform refuses a round from the wrong party with a
+  // 409. Publishing all three from one caller therefore only works in a solo self-test, so
+  // this verb publishes only the caller's own rounds, planned in lib/rotation-plan.ts,
+  // which next_step reads too.
   server.tool(
     'publish_rotation_key',
-    "Submit a joint rotation key: publishes the two contributions and the combined key as the three rotation keysetup rounds, then reports whether the platform completed the rotation setup. Use this INSTEAD of publish_final_keys for rotation keys - publish_final_keys has no rotation slot and putting a rotation key in another slot is accepted by the platform but produces a wrong answer. Round numbers are read from the permission's own manifest.",
+    "Publish YOUR rotation key rounds, one per call, and report what is left. Use this INSTEAD of publish_final_keys for rotation keys: publish_final_keys has no rotation slot, and a rotation key put in another slot is accepted by the platform but produces a wrong answer. "
+      + "Each round belongs to a keysetup role. The LEAD publishes rotation-round1 (pass leadContribution), then, once the main's continuation is in, rotation-combine (pass combined). The MAIN publishes rotation-round1-continue (pass mainContribution), then rotation-combine (pass combined). A solo self-test holds both roles and publishes all three. "
+      + "Pass the files you have; the reply names the next round, the file it needs and how to make it, or says you are waiting on the other party. Round numbers come from the permission's own manifest. "
+      + 'A large round is sent in the background: if it is not finished within about 20 seconds the reply carries a transferId instead; then call transfer_status with it until it is done (its result is this verb\'s reply), and do not call this verb again for that round (a repeat call joins the same transfer).',
     {
       permissionId: z.string().describe('Permission id'),
-      leadContribution: z.string().describe("Workdir-relative rotation-contribute output for role 'lead'"),
-      mainContribution: z.string().describe("Workdir-relative rotation-contribute output for role 'main'"),
-      combined: z.string().describe('Workdir-relative rotation-combine output (the final joint rotation key)'),
+      leadContribution: z.string().optional().describe("Workdir-relative rotation_contribute output for role 'lead'. The lead (or a solo self-test) only."),
+      mainContribution: z.string().optional().describe("Workdir-relative rotation_contribute output for role 'main', chained on the lead's rotation-round1. The main (or a solo self-test) only."),
+      combined: z.string().optional().describe("Workdir-relative rotation_combine output, made with the LEAD's share as shareA and the MAIN's as shareB on both machines."),
       signingKey: z.string().describe('Workdir-relative Ed25519 signing-secret file name'),
     },
-    async (p) => {
+    async (p, extra) => {
       try {
         const ks = await api.get(`/api/fhe-permissions/${p.permissionId}/keysetup`) as Record<string, unknown>;
-        const manifest = (ks.roundManifest as Array<{ round: number; messageType: string }>) || [];
-        const roundFor = (mt: string) => manifest.find((e) => e.messageType === mt)?.round;
-
-        const steps: Array<[string, string]> = [
-          ['rotation-round1', p.leadContribution],
-          ['rotation-round1-continue', p.mainContribution],
-          ['rotation-combine', p.combined],
-        ];
-        const missing = steps.map(([mt]) => mt).filter((mt) => roundFor(mt) === undefined);
+        const manifest = (ks.roundManifest as ManifestEntry[]) || [];
+        const rounds = rotationRounds(manifest);
+        const missing = ROTATION_ORDER.filter((mt) => !rounds.some((r) => r.messageType === mt));
         if (missing.length) {
           return fail(
             `this permission's manifest has no rotation rounds (${missing.join(', ')}). Rotation rounds only appear AFTER the rule-list input is declared, because the platform derives the index set from it. Declare that input first, then call this again.`,
           );
         }
 
-        // ONE round per call, resumable. The three rotation payloads are ~320MB each,
-        // so uploading all three inside a single tool call ran past the MCP client's
-        // timeout every time, and the operator had to fall back to publishing the
-        // rounds by hand. Publish the first outstanding round, report what is left,
-        // and let the caller call again.
-        // Count only OUR OWN contributions. `contributions` is keyed by collaboration id,
-        // and rotation rounds are per-party: BOTH sides submit their own round 9. Flattening
-        // every party's rounds into one set made a round the PEER had submitted look like
-        // ours, so once the peer was fully done this verb found nothing outstanding, uploaded
-        // nothing, and returned `published: []` alongside a success - leaving rotation stuck
-        // at 'combining' forever with no error anywhere. guide.ts already scoped this
-        // correctly; this did not.
         const perm = await api.get(`/api/fhe-permissions/${p.permissionId}`) as Record<string, unknown>;
-        // The DATA role, and correct here: participants{} is keyed that way, so this is
-        // only asking "which collaboration id is mine". It is NOT the keysetup role, and
-        // must not be reused as one - see the two-roles note at the top of guide.ts.
+        const isSolo = perm.grantType === 'internal';
+        // The KEYSETUP role decides which rounds are ours. Null on joint keys built before
+        // the platform recorded it; fall back to the data role, right wherever the two agree.
+        const role: KeysetupRole = ks.yourKeysetupRole === 'lead' || ks.yourKeysetupRole === 'main'
+          ? ks.yourKeysetupRole
+          : (perm.role === 'dataOwner' ? 'lead' : 'main');
+
+        // Count only OUR OWN contributions. `contributions` is keyed by collaboration id,
+        // and rotation-combine is per-party: BOTH sides submit their own. Flattening every
+        // party's rounds into one set made a round the PEER had submitted look like ours.
+        // participants{} is keyed by the DATA role: this only asks "which collaboration id is mine".
         const myParty: 'owner' | 'consumer' = perm.role === 'dataOwner' ? 'owner' : 'consumer';
         const participants = (ks.participants as Record<string, { collaborationId?: string }>) || {};
         const myCollab = participants[myParty]?.collaborationId;
         const allContribs = (ks.contributions as Record<string, number[]>) || {};
         const contributed = new Set<number>((myCollab && allContribs[myCollab]) || []);
-        const outstanding = steps.filter(([mt]) => !contributed.has(roundFor(mt)!));
+        const status = String((ks.pendingRotationKeySetup as Record<string, unknown> | null)?.status ?? 'unknown');
 
-        const signingPath = resolveInWorkdir(p.signingKey);
+        const plan = planRotation({ manifest, role, isSolo, contributed, status });
+        const files: Record<RotationParam, string | undefined> = {
+          leadContribution: p.leadContribution, mainContribution: p.mainContribution, combined: p.combined,
+        };
+
+        // Upload at most ONE round per call. The payloads are hundreds of megabytes each, so
+        // even one can outlast the client's wait: a large round runs as a background
+        // transfer, together with the status read and the summary that follow it.
         const published: Array<Record<string, unknown>> = [];
-        if (outstanding.length) {
-          const [messageType, file] = outstanding[0];
-          const round = roundFor(messageType)!;
-          const r = await publishMessage(
-            p.permissionId, round, messageType, resolveInWorkdir(file), signingPath,
-          );
-          if (!r.ok) return fail(`${messageType} (round ${round}): ${r.error}`);
-          published.push({ round, messageType, mode: r.mode });
+        if (plan.next.kind === 'publish') {
+          const { round, messageType, param } = plan.next;
+          const file = files[param];
+          if (!file) {
+            return fail(
+              `Your next rotation round is ${round} (${messageType}), and it needs ${param}. Make it with: ${howToMake(messageType, role, isSolo)} Then call publish_rotation_key again with ${param}.`,
+              { keysetupRole: isSolo ? 'both (solo self-test)' : role, nextRound: { round, messageType, param } },
+            );
+          }
+          const payloadPath = resolveInWorkdir(file);
+          const signingPath = resolveInWorkdir(p.signingKey);
+          const publishRound = async (ctl?: TransferControl) => {
+            const r = await publishMessage(p.permissionId, round, messageType, payloadPath, signingPath, ctl);
+            if (!r.ok) throw new Error(`${messageType} (round ${round}): ${r.error}`);
+            return [{ round, messageType, mode: r.mode }];
+          };
+          const { size } = await stat(payloadPath);
+          if (size < INLINE_THRESHOLD_BYTES) {
+            try {
+              published.push(...await publishRound());
+            } catch (e) {
+              return fail((e as Error).message);
+            }
+            contributed.add(round);
+          } else {
+            const { transfer } = transfers.startOrJoin(
+              publishKey(p.permissionId, round, messageType),
+              {
+                kind: 'upload', verb: 'publish_rotation_key', permissionId: p.permissionId,
+                messageType, path: payloadPath, bytesTotal: size,
+              },
+              async (ctl) => {
+                const done = await publishRound(ctl);
+                contributed.add(round);
+                return rotationReport(p.permissionId, { manifest, role, isSolo, contributed }, done);
+              },
+            );
+            return await replyForTransfer(transfer, extra as ProgressSink);
+          }
         }
-        const remaining = outstanding.slice(1).map(([mt]) => ({ round: roundFor(mt)!, messageType: mt }));
 
-        // Report the gate rather than leaving the caller to guess: keysetupState reads
-        // "complete" on an internal grant from the moment it is created, so it is not
-        // evidence of anything here.
-        const after = await api.get(`/api/fhe-permissions/${p.permissionId}/keysetup`) as Record<string, unknown>;
-        const rot = (after.pendingRotationKeySetup as Record<string, unknown>) || {};
-        const status = (rot.status as string) ?? 'unknown';
-        return ok({
-          published,
-          remaining,
-          rotationStatus: status,
-          completedAt: rot.completedAt ?? null,
-          ready: status === 'complete',
-          summary: remaining.length
-            ? `Published round ${published[0]?.round}. ${remaining.length} rotation round(s) still to publish: ${remaining.map((r) => `${r.round} (${r.messageType})`).join(', ')}. Call publish_rotation_key again to send the next one. Each call uploads one ~320MB payload, which is why they are not batched.`
-            : status === 'complete'
-            ? 'Rotation key setup is COMPLETE. The permission can now run.'
-            : published.length === 0
-            // Nothing published AND nothing outstanding means THIS side has already sent all
-            // three rounds, so the gap is the peer's. Say that, rather than reporting a bare
-            // success: an empty publish list read as "done" would stall a whole
-            // collaboration with no error on either side.
-            ? `Nothing left to publish from this side: all three rotation rounds have already been submitted by you. Rotation still reports '${status}', so the OTHER party has not submitted theirs. TELL THE USER to ask them to complete their rotation augmentation, naming the round. Triggering now is refused by the platform with a 409 and costs nothing, but it will not run.`
-            : `Rotation key setup reports '${status}', not 'complete'. Do not trigger an execution yet; the platform refuses it with a 409 and no credit is charged, but it will not run. Call get_rotation_status again, and if it does not reach 'complete', report that rather than retrying.`,
-        });
+        return ok(await rotationReport(p.permissionId, { manifest, role, isSolo, contributed }, published));
       } catch (e) {
         return fail(e instanceof Error ? e.message : 'publish_rotation_key failed');
       }
     },
   );
+
+  // publish_rotation_key's answer after its upload (if any): what this side has published,
+  // what is left, and what to do next. A separate function because a large round runs it in
+  // the background, after the upload.
+  async function rotationReport(
+    permissionId: string,
+    c: { manifest: ManifestEntry[]; role: KeysetupRole; isSolo: boolean; contributed: Set<number> },
+    published: Array<Record<string, unknown>>,
+  ): Promise<Record<string, unknown>> {
+    const { manifest, role, isSolo, contributed } = c;
+    // Report the gate rather than leaving the caller to guess: keysetupState reads
+    // "complete" on an internal grant from the moment it is created, so it is not
+    // evidence of anything here.
+    const after = await api.get(`/api/fhe-permissions/${permissionId}/keysetup`) as Record<string, unknown>;
+    const rot = (after.pendingRotationKeySetup as Record<string, unknown>) || {};
+    const afterStatus = (rot.status as string) ?? 'unknown';
+    const then = planRotation({ manifest, role, isSolo, contributed, status: afterStatus });
+    const remaining = then.owed.map((r) => ({ round: r.round, messageType: r.messageType }));
+    const did = published.length ? `Published round ${published[0].round} (${published[0].messageType}). ` : '';
+
+    let summary: string;
+    if (afterStatus === 'complete') {
+      summary = `${did}Rotation key setup is COMPLETE. The permission can now run.`;
+    } else if (then.next.kind === 'publish') {
+      summary = `${did}Your next rotation round is ${then.next.round} (${then.next.messageType}). Make it with: ${howToMake(then.next.messageType, role, isSolo)} Then call publish_rotation_key again with ${then.next.param}.`;
+    } else if (then.next.kind === 'wait') {
+      const w = then.next.waitingFor;
+      summary = `${did}BLOCKED on the other party: your round ${then.next.round} (${then.next.messageType}) needs the keysetup ${w.party}'s round ${w.round ?? '?'} (${w.messageType}) first. TELL THE USER to ask the other party to run their rotation step now; polling alone will not unblock it. Then call next_step again.`;
+    } else {
+      // Nothing left for this side, and not complete: the gap is the peer's. Say that
+      // rather than reporting a bare success, which would stall the whole collaboration.
+      summary = `${did}Nothing left to publish from this side: your rotation rounds are all in. Rotation still reports '${afterStatus}', so the OTHER party has not finished theirs. TELL THE USER to ask them to complete their rotation step. Triggering now is refused by the platform with a 409 and costs nothing, but it will not run.`;
+    }
+
+    return {
+      keysetupRole: isSolo ? 'both (solo self-test)' : role,
+      published,
+      remaining,
+      rotationStatus: afterStatus,
+      completedAt: rot.completedAt ?? null,
+      ready: afterStatus === 'complete',
+      summary,
+    };
+  }
 
   // ---- get_rotation_status ----
   // Read-only view of the one gate nothing else exposed. Without it an agent that had
@@ -952,7 +1239,7 @@ export function registerPipelineTools(server: McpServer, api: JulennyApiClient) 
   // them, and had to ask a human to read the database.
   server.tool(
     'get_rotation_status',
-    "Report whether rotation key setup is complete for a permission, for functions whose requiredEvalKeys include 'rotation'. Returns the status, the derived rotation indices count, and whether it is safe to trigger. Note that keysetupState is NOT a substitute: on an internal (solo) grant it reads 'complete' from creation, before any key exists.",
+    "Report whether rotation key setup is complete for a permission, for functions whose requiredEvalKeys include 'rotation'. Returns the status, the platform-derived rotation indices (pass `indices` straight to rotation_contribute; both parties must use this same set), and whether it is safe to trigger. Note that keysetupState is NOT a substitute: on an internal (solo) grant it reads 'complete' from creation, before any key exists.",
     { permissionId: z.string().describe('Permission id') },
     async (p) => {
       try {
@@ -970,6 +1257,11 @@ export function registerPipelineTools(server: McpServer, api: JulennyApiClient) 
           rotationRequired: true,
           status,
           indexCount: indices.length,
+          // The set the platform derived from the declared rule list, which is the set the
+          // scripts contribute with. The keysetup lead usually does not hold the rule list
+          // (the other party uploads it), so derive_rotation_indices cannot run there:
+          // without this the lead had no way to make its contribution at all.
+          indices: indices.join(','),
           completedAt: rot.completedAt ?? null,
           ready: status === 'complete',
           summary: status === 'complete'

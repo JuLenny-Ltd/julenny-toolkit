@@ -913,13 +913,24 @@ namespace JuLennyToolkit::Services
 
             auto ct_bytes = read_bytes(options.ciphertext_path);
             auto sk_bytes = read_bytes(options.secret_key_path);
-            auto ct = fhe_toolkit::crypto::Ciphertext::deserialize(ctx, ct_bytes);
             auto sk = fhe_toolkit::crypto::SecretKey::deserialize(ctx, sk_bytes);
 
-            auto partial = options.is_lead
-                ? ctx.partial_decrypt_lead(sk, ct)
-                : ctx.partial_decrypt_main(sk, ct);
-            auto partial_bytes = partial.serialize();
+            // A large-dataset itemized result is many ciphertexts in one file: partially decrypt
+            // each, into one partial file, exactly as the CLI does. Everything else is one
+            // ciphertext.
+            std::vector<std::byte> partial_bytes;
+            if (fhe_toolkit::psi::itemized_kind(ct_bytes) != fhe_toolkit::psi::ItemizedKind::none)
+            {
+                partial_bytes = fhe_toolkit::psi::partial_decrypt_itemized(ctx, sk, ct_bytes, options.is_lead);
+            }
+            else
+            {
+                auto ct = fhe_toolkit::crypto::Ciphertext::deserialize(ctx, ct_bytes);
+                auto partial = options.is_lead
+                    ? ctx.partial_decrypt_lead(sk, ct)
+                    : ctx.partial_decrypt_main(sk, ct);
+                partial_bytes = partial.serialize();
+            }
 
             if (options.output_path.has_parent_path())
                 std::filesystem::create_directories(options.output_path.parent_path());
@@ -1277,9 +1288,10 @@ namespace JuLennyToolkit::Services
             if (!spec) { result.error = L"unknown context spec: " + widen(options.context_spec); return result; }
 
             fhe_toolkit::crypto::Context ctx(*spec);
-            auto sk_bytes = read_bytes(options.secret_key_path);
-            auto sk = fhe_toolkit::crypto::SecretKey::deserialize(ctx, sk_bytes);
+            auto sk = fhe_toolkit::crypto::SecretKey::deserialize(ctx, read_bytes(options.secret_key_path));
 
+            // Inputs are read straight from their files and freed at the end of
+            // their branch, before the output is written.
             fhe_toolkit::crypto::EvalKey out;
             if (options.round == 1 && options.role == "lead")
             {
@@ -1287,30 +1299,26 @@ namespace JuLennyToolkit::Services
             }
             else if (options.round == 1 && options.role == "main")
             {
-                auto prev_bytes = read_bytes(options.peer_share_path);
-                auto prev = fhe_toolkit::crypto::EvalKey::deserialize(ctx, prev_bytes);
+                auto prev = fhe_toolkit::crypto::EvalKey::load_file(ctx, options.peer_share_path);
                 out = ctx.relin_round1_continue(sk, prev);
             }
             else
             {
-                auto c1_bytes = read_bytes(options.combined_r1_path);
-                auto c1 = fhe_toolkit::crypto::EvalKey::deserialize(ctx, c1_bytes);
-                auto jpk_bytes = read_bytes(options.joint_pk_path);
-                auto jpk = fhe_toolkit::crypto::PublicKey::deserialize(ctx, jpk_bytes);
+                auto c1 = fhe_toolkit::crypto::EvalKey::load_file(ctx, options.combined_r1_path);
+                auto jpk = fhe_toolkit::crypto::PublicKey::deserialize(ctx, read_bytes(options.joint_pk_path));
                 out = ctx.relin_round2(sk, c1, jpk);
             }
 
-            auto out_bytes = out.serialize();
             if (options.output_path.has_parent_path())
                 std::filesystem::create_directories(options.output_path.parent_path());
-            write_bytes(options.output_path, out_bytes);
+            const std::uint64_t out_bytes = out.save_file(options.output_path);
 
             std::wostringstream summary;
             summary << L"Relinearization key contribution (round " << options.round;
             if (options.round == 1) summary << L", role " << widen(options.role);
             summary << L").\n\n";
             summary << L"  Output: " << options.output_path.wstring() << L"\n";
-            summary << L"          (" << out_bytes.size() << L" bytes)\n\n";
+            summary << L"          (" << out_bytes << L" bytes)\n\n";
             summary << L"Upload this file to the platform's keysetup page for the current "
                        L"sub-round; the peer will download it and produce the matching contribution.";
             result.summary = summary.str();
@@ -1351,31 +1359,34 @@ namespace JuLennyToolkit::Services
             if (!spec) { result.error = L"unknown context spec: " + widen(options.context_spec); return result; }
 
             fhe_toolkit::crypto::Context ctx(*spec);
-            auto a = fhe_toolkit::crypto::EvalKey::deserialize(ctx, read_bytes(options.share_a_path));
-            auto b = fhe_toolkit::crypto::EvalKey::deserialize(ctx, read_bytes(options.share_b_path));
 
+            // The two shares are read straight from their files and freed as
+            // soon as the combined key exists, before it is written.
             fhe_toolkit::crypto::EvalKey out;
-            if (options.round == 1)
             {
-                auto jpk = fhe_toolkit::crypto::PublicKey::deserialize(ctx, read_bytes(options.joint_pk_path));
-                out = ctx.relin_combine_round1(a, b, jpk);
-            }
-            else
-            {
-                auto c1 = fhe_toolkit::crypto::EvalKey::deserialize(ctx, read_bytes(options.combined_r1_path));
-                out = ctx.relin_combine_round2(a, b, c1);
+                auto a = fhe_toolkit::crypto::EvalKey::load_file(ctx, options.share_a_path);
+                auto b = fhe_toolkit::crypto::EvalKey::load_file(ctx, options.share_b_path);
+                if (options.round == 1)
+                {
+                    auto jpk = fhe_toolkit::crypto::PublicKey::deserialize(ctx, read_bytes(options.joint_pk_path));
+                    out = ctx.relin_combine_round1(a, b, jpk);
+                }
+                else
+                {
+                    auto c1 = fhe_toolkit::crypto::EvalKey::load_file(ctx, options.combined_r1_path);
+                    out = ctx.relin_combine_round2(a, b, c1);
+                }
             }
 
-            auto out_bytes = out.serialize();
             if (options.output_path.has_parent_path())
                 std::filesystem::create_directories(options.output_path.parent_path());
-            write_bytes(options.output_path, out_bytes);
+            const std::uint64_t out_bytes = out.save_file(options.output_path);
 
             std::wostringstream summary;
             summary << L"Relinearization key " << (options.round == 1 ? L"round-1 intermediate" : L"final")
                     << L" combine.\n\n";
             summary << L"  Output: " << options.output_path.wstring() << L"\n";
-            summary << L"          (" << out_bytes.size() << L" bytes)\n\n";
+            summary << L"          (" << out_bytes << L" bytes)\n\n";
             summary << L"Both parties should produce byte-identical output. Upload "
                        L"(or upload the hash) for byte-equality verification against the peer.";
             result.summary = summary.str();
@@ -1413,27 +1424,25 @@ namespace JuLennyToolkit::Services
             fhe_toolkit::crypto::Context ctx(*spec);
             auto sk = fhe_toolkit::crypto::SecretKey::deserialize(ctx, read_bytes(options.secret_key_path));
 
-            fhe_toolkit::crypto::SumKeyMap out;
+            // A sum key set is large: it is made, and the peer's share read,
+            // one key at a time, straight to and from the files.
+            if (options.output_path.has_parent_path())
+                std::filesystem::create_directories(options.output_path.parent_path());
+            std::uint64_t out_bytes = 0;
             if (options.role == "lead")
             {
-                out = ctx.sum_round1_initial(sk);
+                out_bytes = ctx.sum_round1_initial_file(sk, options.output_path);
             }
             else
             {
-                auto prev = fhe_toolkit::crypto::SumKeyMap::deserialize(ctx, read_bytes(options.peer_share_path));
                 auto jpk = fhe_toolkit::crypto::PublicKey::deserialize(ctx, read_bytes(options.joint_pk_path));
-                out = ctx.sum_round1_continue(sk, prev, jpk);
+                out_bytes = ctx.sum_round1_continue_file(sk, options.peer_share_path, jpk, options.output_path);
             }
-
-            auto out_bytes = out.serialize();
-            if (options.output_path.has_parent_path())
-                std::filesystem::create_directories(options.output_path.parent_path());
-            write_bytes(options.output_path, out_bytes);
 
             std::wostringstream summary;
             summary << L"Sum key contribution (role " << widen(options.role) << L").\n\n";
             summary << L"  Output: " << options.output_path.wstring() << L"\n";
-            summary << L"          (" << out_bytes.size() << L" bytes)\n\n";
+            summary << L"          (" << out_bytes << L" bytes)\n\n";
             summary << L"Upload this file to the platform; the peer will download it next.";
             result.summary = summary.str();
             result.success = true;
@@ -1459,20 +1468,19 @@ namespace JuLennyToolkit::Services
             if (!spec) { result.error = L"unknown context spec: " + widen(options.context_spec); return result; }
 
             fhe_toolkit::crypto::Context ctx(*spec);
-            auto a = fhe_toolkit::crypto::SumKeyMap::deserialize(ctx, read_bytes(options.share_a_path));
-            auto b = fhe_toolkit::crypto::SumKeyMap::deserialize(ctx, read_bytes(options.share_b_path));
             auto jpk = fhe_toolkit::crypto::PublicKey::deserialize(ctx, read_bytes(options.joint_pk_path));
 
-            auto out = ctx.sum_combine(a, b, jpk);
-            auto out_bytes = out.serialize();
+            // Combined one key at a time, straight from and to the files; the
+            // output is byte for byte the in-memory combine's.
             if (options.output_path.has_parent_path())
                 std::filesystem::create_directories(options.output_path.parent_path());
-            write_bytes(options.output_path, out_bytes);
+            const std::uint64_t out_bytes =
+                ctx.sum_combine_files(options.share_a_path, options.share_b_path, jpk, options.output_path);
 
             std::wostringstream summary;
             summary << L"Sum key final combine.\n\n";
             summary << L"  Output: " << options.output_path.wstring() << L"\n";
-            summary << L"          (" << out_bytes.size() << L" bytes)\n\n";
+            summary << L"          (" << out_bytes << L" bytes)\n\n";
             summary << L"Both parties should produce byte-identical output. Upload "
                        L"(or upload the hash) for byte-equality verification against the peer.";
             result.summary = summary.str();
@@ -1544,28 +1552,27 @@ namespace JuLennyToolkit::Services
             fhe_toolkit::crypto::Context ctx(*spec);
             auto sk = fhe_toolkit::crypto::SecretKey::deserialize(ctx, read_bytes(options.secret_key_path));
 
-            fhe_toolkit::crypto::RotationKeyMap out;
+            // Made, and the peer's share read, one key at a time, straight to
+            // and from the files.
+            if (options.output_path.has_parent_path())
+                std::filesystem::create_directories(options.output_path.parent_path());
+            std::uint64_t out_bytes = 0;
             if (options.role == "lead")
             {
-                out = ctx.rotation_round1_initial(sk, indices);
+                out_bytes = ctx.rotation_round1_initial_file(sk, indices, options.output_path);
             }
             else
             {
-                auto prev = fhe_toolkit::crypto::RotationKeyMap::deserialize(ctx, read_bytes(options.peer_share_path));
                 auto jpk = fhe_toolkit::crypto::PublicKey::deserialize(ctx, read_bytes(options.joint_pk_path));
-                out = ctx.rotation_round1_continue(sk, prev, indices, jpk);
+                out_bytes = ctx.rotation_round1_continue_file(sk, options.peer_share_path, indices, jpk,
+                                                              options.output_path);
             }
-
-            auto out_bytes = out.serialize();
-            if (options.output_path.has_parent_path())
-                std::filesystem::create_directories(options.output_path.parent_path());
-            write_bytes(options.output_path, out_bytes);
 
             std::wostringstream summary;
             summary << L"Rotation key contribution (role " << widen(options.role)
                     << L", " << indices.size() << L" indices).\n\n";
             summary << L"  Output: " << options.output_path.wstring() << L"\n";
-            summary << L"          (" << out_bytes.size() << L" bytes)\n\n";
+            summary << L"          (" << out_bytes << L" bytes)\n\n";
             summary << L"Upload this file to the platform; the peer will download it next.";
             result.summary = summary.str();
             result.success = true;
@@ -1591,20 +1598,19 @@ namespace JuLennyToolkit::Services
             if (!spec) { result.error = L"unknown context spec: " + widen(options.context_spec); return result; }
 
             fhe_toolkit::crypto::Context ctx(*spec);
-            auto a = fhe_toolkit::crypto::RotationKeyMap::deserialize(ctx, read_bytes(options.share_a_path));
-            auto b = fhe_toolkit::crypto::RotationKeyMap::deserialize(ctx, read_bytes(options.share_b_path));
             auto jpk = fhe_toolkit::crypto::PublicKey::deserialize(ctx, read_bytes(options.joint_pk_path));
 
-            auto out = ctx.rotation_combine(a, b, jpk);
-            auto out_bytes = out.serialize();
+            // Combined one key at a time, straight from and to the files; the
+            // output is byte for byte the in-memory combine's.
             if (options.output_path.has_parent_path())
                 std::filesystem::create_directories(options.output_path.parent_path());
-            write_bytes(options.output_path, out_bytes);
+            const std::uint64_t out_bytes =
+                ctx.rotation_combine_files(options.share_a_path, options.share_b_path, jpk, options.output_path);
 
             std::wostringstream summary;
             summary << L"Rotation key final combine.\n\n";
             summary << L"  Output: " << options.output_path.wstring() << L"\n";
-            summary << L"          (" << out_bytes.size() << L" bytes)\n\n";
+            summary << L"          (" << out_bytes << L" bytes)\n\n";
             summary << L"Both parties should produce byte-identical output. Upload "
                        L"(or upload the hash) for byte-equality verification against the peer.";
             result.summary = summary.str();

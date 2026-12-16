@@ -8,6 +8,7 @@ set(FHE_TOOLKIT_CORE_SOURCES
     src/registry/signature.cpp
     src/registry/trust_root.cpp
     src/crypto/signing.cpp
+    src/crypto/free_memory.cpp
     src/psi/digest.cpp
     src/psi/table.cpp
     src/psi/reference.cpp
@@ -24,6 +25,7 @@ if(FHE_TOOLKIT_USE_OPENFHE)
         src/crypto/keys.cpp
         src/crypto/ciphertext.cpp
         src/crypto/eval_keys.cpp
+        src/crypto/key_stream.cpp
         # The signature-table encoder encrypts, so it needs the crypto context.
         src/psi/encoder.cpp
         src/psi/itemized_result.cpp
@@ -67,8 +69,12 @@ if(FHE_TOOLKIT_USE_OPENFHE)
             OPENFHEpke_static
             OPENFHEbinfhe_static
             OPENFHEcore_static
-            OpenMP::OpenMP_CXX
     )
+    # OpenMP is optional (cmake/Dependencies.cmake): the Windows OpenFHE build is made without
+    # it, while the Linux one uses it. Link it only where it was found.
+    if(TARGET OpenMP::OpenMP_CXX)
+        target_link_libraries(fhe_toolkit_core PRIVATE OpenMP::OpenMP_CXX)
+    endif()
     target_include_directories(fhe_toolkit_core SYSTEM PRIVATE
         ${OpenFHE_INCLUDE}
         ${OpenFHE_INCLUDE}/core

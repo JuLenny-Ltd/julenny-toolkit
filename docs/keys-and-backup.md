@@ -12,7 +12,7 @@ connector (the MCP server) and the CLI. By default that is `~/julenny-workdir`
 when you installed, that choice was recorded and all three use it.
 
 Your own data files sit flat at the top. Each collaboration gets a folder of its
-own below that:
+own below that, named after the collaboration's joint key:
 
 ```
 ~/julenny-workdir/
@@ -21,7 +21,7 @@ own below that:
     signing_secret_key.bin      # your company signing identity (per company)
     signing_public_key.bin
   collabs/
-    <collaboration-id>/
+    <joint-key-id>/             # one folder per collaboration
       config.env                # which permission/function this folder targets
       function-def.json         # the signed function definition (re-fetchable)
       keys/
@@ -33,8 +33,8 @@ own below that:
 
 The scripts name your secret share by your role in the key setup:
 `fhe_secret_key.bin` if this machine led it, `my_share_secret.bin` if it joined.
-The MCP server keeps it under the name your agent chose, in the same
-collaboration folder. Either way it is **your half of the joint key**, and it
+The connector keeps it under the name and folder your agent chose, inside the
+working folder. Either way it is **your half of the joint key**, and it
 never leaves your machine.
 
 ## What is irreplaceable, and what is not

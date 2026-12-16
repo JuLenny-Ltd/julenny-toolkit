@@ -775,6 +775,7 @@ function Invoke-JlApi {
 
     try {
         $script:JL_LAST_API_ERROR = ''
+        $script:JL_LAST_API_STATUS = 0
         return Invoke-RestMethod @params
     } catch {
         # The platform explains every refusal in the response body - "Partner company not
@@ -810,8 +811,19 @@ function Invoke-JlApi {
         if (-not $friendly) { $friendly = $_.Exception.Message }
 
         $script:JL_LAST_API_ERROR = $friendly
+        # With -AllowFailure the caller gets $null either way; the status tells a refusal
+        # the platform explained (4xx) from a platform that could not be reached (0).
+        $script:JL_LAST_API_STATUS = if ($status) { [int] $status } else { 0 }
         if ($AllowFailure) { return $null }
 
+        # A refused key gets the same explanation as in lib.sh: on its own, "failed (401)"
+        # does not say that the key is the problem, or that a key from another platform
+        # fails exactly this way.
+        if ($status -eq 401) {
+            Stop-JlWithError ("The platform rejected this API key (401) at $($script:JULENNY_API_BASE).`n" +
+                "     The key is wrong, inactive, or belongs to a different environment.`n" +
+                "     A dev key used against prod fails exactly this way.")
+        }
         $prefix = if ($status) { "$Method $Path failed ($status)" } else { "$Method $Path failed" }
         Stop-JlWithError "$prefix`: $friendly"
     }
@@ -2057,6 +2069,52 @@ function Select-JlFunction {
     return $funcs[$n - 1]
 }
 
+# -------- account-scoped API key and platform --------
+# account.env remembers this working folder's API key AND the platform that issued it.
+# A key belongs to one platform, so the two are kept together: with only the key saved,
+# a folder used with any other platform fell back to https://julenny.net on every new
+# setup and sent its key to the wrong place. Twin of lib.sh.
+function Get-JlAccountValue([string]$Name) {
+    $value = ''
+    if (Test-Path -LiteralPath $script:JL_ACCOUNT_CONFIG) {
+        foreach ($line in (Get-Content -LiteralPath $script:JL_ACCOUNT_CONFIG)) {
+            if ($line -match ('^\s*' + [regex]::Escape($Name) + '\s*=\s*"?([^"]*)"?\s*$')) { $value = $Matches[1] }
+        }
+    }
+    return $value
+}
+
+# The one platform this folder's existing collaborations use, or '' when there are none
+# or they disagree. Lets a folder set up before the platform was remembered work out its
+# own instead of assuming the default.
+function Get-JlCollabPlatformOfFolder {
+    $bases = @()
+    if (Test-Path -LiteralPath $script:JL_COLLABS_DIR) {
+        foreach ($cfg in (Get-ChildItem -LiteralPath $script:JL_COLLABS_DIR -Directory | ForEach-Object { Join-Path $_.FullName 'config.env' })) {
+            if (-not (Test-Path -LiteralPath $cfg)) { continue }
+            foreach ($line in (Get-Content -LiteralPath $cfg)) {
+                if ($line -match '^\s*JULENNY_API_BASE\s*=\s*"?([^"]*)"?\s*$') { $bases += $Matches[1] }
+            }
+        }
+    }
+    $unique = @($bases | Sort-Object -Unique)
+    if ($unique.Count -eq 1) { return $unique[0] }
+    return ''
+}
+
+# Remember the key and its platform together.
+function Save-JlAccountSettings {
+    if (-not (Test-Path -LiteralPath $script:JL_ROOT)) {
+        New-Item -ItemType Directory -Path $script:JL_ROOT -Force | Out-Null
+    }
+    $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+    [System.IO.File]::WriteAllText($script:JL_ACCOUNT_CONFIG,
+        "# JuLenny account-scoped settings: the API key and the platform it belongs to. Delete this file to be asked again.`r`n" +
+        "JULENNY_API_KEY=`"$($script:JULENNY_API_KEY)`"`r`n" +
+        "JULENNY_API_BASE=`"$($script:JULENNY_API_BASE)`"`r`n", $utf8NoBom)
+    Write-JlInfo "Remembered for future runs: $($script:JL_ACCOUNT_CONFIG) (delete it to be asked again)"
+}
+
 # Session setup, for BOTH sides.
 #
 # There is no owner-only permission creation. The platform takes a permission's data
@@ -2072,30 +2130,41 @@ function Invoke-JlInitSession {
     }
 
     # -------- API connection --------
-    # An inherited JULENNY_API_BASE is honoured so a run can be pointed at a
-    # staging host, but it is announced rather than applied silently: a stale
-    # value sends every call to the wrong host, and the only symptom is an empty
-    # collaboration list, which reads as "you have no collaborations".
+    # Which platform, in this order (twin of 00-init.sh):
+    #   1. JULENNY_API_BASE in the environment: an explicit choice, always announced.
+    #   2. The platform this working folder remembers beside its API key (account.env).
+    #   3. The one platform this folder's existing collaborations use: a folder set up
+    #      before the platform was remembered. It is remembered from now on.
+    #   4. https://julenny.net.
+    # A wrong value sends every call to the wrong host, and the only symptoms are an
+    # empty collaboration list or a refused key, so anything but the default is shown.
+    $folderBase = Get-JlAccountValue 'JULENNY_API_BASE'
+    if (-not $folderBase) { $folderBase = Get-JlCollabPlatformOfFolder }
     if ($env:JULENNY_API_BASE) {
         $script:JULENNY_API_BASE = $env:JULENNY_API_BASE
+        if ($script:JULENNY_API_BASE -ne 'https://julenny.net') {
+            Write-JlWarn "Using a non-default platform host from JULENNY_API_BASE:"
+            Write-JlWarn "    $($script:JULENNY_API_BASE)"
+            if (-not $folderBase) { Write-JlWarn "Clear JULENNY_API_BASE to use https://julenny.net." }
+        }
+        if ($folderBase -and $folderBase -ne $script:JULENNY_API_BASE) {
+            Write-JlWarn "This working folder belongs to ${folderBase}: its API key and collaborations come from there."
+            Write-JlWarn "JULENNY_API_BASE points at $($script:JULENNY_API_BASE) instead, so the key will probably be refused."
+            Write-JlWarn "Clear JULENNY_API_BASE, or point JULENNY_WORKDIR at that platform's working folder."
+        }
+    } elseif ($folderBase) {
+        $script:JULENNY_API_BASE = $folderBase
+        if ($script:JULENNY_API_BASE -ne 'https://julenny.net') {
+            Write-JlInfo "Platform remembered by this working folder: $($script:JULENNY_API_BASE)"
+        }
     } else {
         $script:JULENNY_API_BASE = 'https://julenny.net'
-    }
-    if ($script:JULENNY_API_BASE -ne 'https://julenny.net') {
-        Write-JlWarn "Using a non-default platform host from JULENNY_API_BASE:"
-        Write-JlWarn "    $($script:JULENNY_API_BASE)"
-        Write-JlWarn "Clear JULENNY_API_BASE to use https://julenny.net."
     }
 
     # A key already in the environment wins, so the operator can supply it
     # without an interactive paste. Terminals vary in how they treat a pasted
     # secret at a hidden prompt, and this is the route a scripted run would use.
-    $rememberedKey = ''
-    if (Test-Path -LiteralPath $script:JL_ACCOUNT_CONFIG) {
-        foreach ($line in (Get-Content -LiteralPath $script:JL_ACCOUNT_CONFIG)) {
-            if ($line -match '^\s*JULENNY_API_KEY\s*=\s*"?([^"]*)"?\s*$') { $rememberedKey = $Matches[1] }
-        }
-    }
+    $rememberedKey = Get-JlAccountValue 'JULENNY_API_KEY'
 
     if ($env:JULENNY_API_KEY) {
         $script:JULENNY_API_KEY = $env:JULENNY_API_KEY
@@ -2104,20 +2173,18 @@ function Invoke-JlInitSession {
         $script:JULENNY_API_KEY = $rememberedKey
         Write-JlInfo "Using the API key remembered for this machine ($($rememberedKey.Length) characters)."
         Write-JlInfo "Delete $($script:JL_ACCOUNT_CONFIG) to be asked again."
+        # A folder that saved its key before the platform was remembered: once its own
+        # collaborations say which platform it is, and that is the one in use, keep it.
+        if (-not (Get-JlAccountValue 'JULENNY_API_BASE') -and $folderBase -and $folderBase -eq $script:JULENNY_API_BASE) {
+            Save-JlAccountSettings
+        }
     } else {
         if ($script:JL_SIDE_KNOWN) {
             $script:JULENNY_API_KEY = Read-JlSecret "$($script:JL_OUR_LABEL)'s API key (starts with sk_live_)"
         } else {
             $script:JULENNY_API_KEY = Read-JlSecret "Your JuLenny API key (starts with sk_live_)"
         }
-        if (-not (Test-Path -LiteralPath $script:JL_ROOT)) {
-            New-Item -ItemType Directory -Path $script:JL_ROOT -Force | Out-Null
-        }
-        $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
-        [System.IO.File]::WriteAllText($script:JL_ACCOUNT_CONFIG,
-            "# JuLenny account-scoped settings. Delete this file to be asked again.`r`n" +
-            "JULENNY_API_KEY=`"$($script:JULENNY_API_KEY)`"`r`n", $utf8NoBom)
-        Write-JlInfo "Remembered for future runs: $($script:JL_ACCOUNT_CONFIG) (delete it to be asked again)"
+        Save-JlAccountSettings
     }
     if (-not $script:JULENNY_API_KEY.StartsWith('sk_live_')) {
         Stop-JlWithError "API key must start with sk_live_"
@@ -2668,6 +2735,14 @@ function Invoke-JlEncryptAndUploadInputs {
             Write-Host " INPUT '$inputName' (ciphertext, role: $MyRole)"
         }
         Write-Host "============================================================"
+
+        # A stated value limit (statedValueLimit on the input, an unsigned field) is said in
+        # advance. Nothing reads or counts the data against it.
+        $limit = $null
+        if (Test-JlHasProperty $inp 'statedValueLimit') { $limit = $inp.statedValueLimit }
+        if (($limit -is [int] -or $limit -is [long]) -and $limit -gt 0) {
+            Write-JlInfo "This function is limited to $limit values per side."
+        }
 
         # The itemized result's layout (encoding plaintext-party-tag): which side's table the
         # result comes back in. The permission's "who sees the result" already settles it, so it

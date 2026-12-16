@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Data consumer: trigger the FHE function execution on the platform.
-# Shows a cost estimate + confirmation (credit system), then triggers and
+# Shows the run's price + confirmation (credit system), then triggers and
 # polls until the execution reaches 'awaiting-release'.
 
 set -euo pipefail
@@ -23,9 +23,9 @@ FUNCTION_DEF="$JL_WORKDIR/function-def.json"
 # -------- Engine selection (multi-engine functions) --------
 # We do NOT derive the engine list from the function-def's .supportedEngines:
 # that is what the function COULD use in theory, not what THIS account may
-# actually run. Instead we estimate engine-agnostically below; the platform's
+# actually run. Instead we check the price engine-agnostically below; the platform's
 # /estimate .options[] comes back already filtered to the engines this plan is
-# eligible for (GPU only if the plan allows it), each with its own cost and
+# eligible for (GPU only if the plan allows it), each with its own price and
 # quoteToken. That drives the menu.
 CHOSEN_ENGINE=""
 QUOTE_TOKEN=""
@@ -53,13 +53,16 @@ echo "$DECLARED" | jq -r 'to_entries[] | select(.value != null) |
     "   \(.key):\n       datasetId   = \(.value.datasetId)\n       declaredAt  = \(.value.declaredAt // "?")"'
 echo "============================================================"
 
-# -------- Cost estimate + confirmation (credit system) --------
-# The platform auto-reserves credits on every execution regardless. The
-# estimate endpoint adds a per-engine cost + balance breakdown and a
-# quoteToken that locks the estimate (5 min) and makes the credit hold
-# precise. We show it, let the operator confirm, and pass the token to
-# /execute. If the endpoint is unavailable we fall back to a plain trigger
-# (the platform still reserves credits server-side).
+# -------- Run price + confirmation (credit system) --------
+# Every run has a fixed price, set per function (and per dataset size for the
+# large-dataset functions). The price check (POST /estimate) returns it per
+# engine as priceCredits, the price that is charged (0 for a free self-test),
+# plus the balance and a quoteToken that locks the price for 5 minutes. We
+# show it, let the operator confirm, and pass the token to /execute. If the
+# platform refuses the price check (no price set, not enough credits, an
+# expired permission) we show its sentence and stop: the run would be refused
+# for the same reason. If it cannot be reached we fall back to a plain
+# trigger (the platform still holds the price server-side).
 # CRITICAL: /estimate and /execute map inputDatasetIds to function inputs BY
 # POSITION, in the function-def's .inputs[] order. Build the array in exactly
 # that order. The declared-picks object's key order is arbitrary (declaration
@@ -92,16 +95,31 @@ recheck_or_stop() {
     exit 0
 }
 
+# What one price-check option costs, in words. priceCredits is the price that is
+# charged; freeSelfTest says when that is 0 because the run is a free self-test.
+price_words() {
+    local i="$1" free price
+    free="$( echo "$EST" | jq -r ".options[$i].freeSelfTest // false")"
+    price="$(echo "$EST" | jq -r ".options[$i].priceCredits // \"?\"")"
+    if [[ "$free" == "true" ]]; then
+        printf 'free (your free self-test of this function)'
+    else
+        printf '%s credits' "$price"
+    fi
+}
+
 EXEC_ID=""
 while [[ -z "$EXEC_ID" ]]; do
     CHOSEN_ENGINE=""
     QUOTE_TOKEN=""
     echo
-    info "Estimating execution cost..."
-    # Engine-agnostic estimate: .options[] returns one entry per engine THIS
+    info "Checking the price of this run..."
+    # Engine-agnostic price check: .options[] returns one entry per engine THIS
     # account may actually run (the platform filters GPU out unless the plan
-    # allows it), each with its own cost and quoteToken.
-    EST="$(curl_jl POST "/api/grants/$JULENNY_PERMISSION_ID/estimate" \
+    # allows it), each with its own price and quoteToken.
+    # A refusal comes back as {"error": ...}; only an unreachable platform or a
+    # 5xx falls back to '{}'.
+    EST="$(JL_CURL_REFUSAL_BODY=1 curl_jl POST "/api/grants/$JULENNY_PERMISSION_ID/estimate" \
             -H "Content-Type: application/json" \
             --data-binary "$(jq -n --argjson ids "$INPUT_IDS" '{inputDatasetIds: $ids}')" \
             2>/dev/null || echo '{}')"
@@ -114,15 +132,13 @@ while [[ -z "$EXEC_ID" ]]; do
             echo
             echo "This function can run on more than one engine available to you:"
             for i in $(seq 0 $(( N_OPTS - 1 ))); do
-                e="$(  echo "$EST" | jq -r ".options[$i].engine         // \"?\"")"
-                c50="$(echo "$EST" | jq -r ".options[$i].costP50Credits // \"?\"")"
-                c90="$(echo "$EST" | jq -r ".options[$i].costP90Credits // \"?\"")"
+                e="$(echo "$EST" | jq -r ".options[$i].engine // \"?\"")"
                 case "$e" in
                     openfhe-cpu)       label="CPU (OpenFHE)" ;;
                     fideslib-ckks-gpu) label="GPU (FIDESlib, L4)" ;;
                     *)                 label="$e" ;;
                 esac
-                printf "   [%d] %-18s %-18s ~%s CR (P90: %s CR)\n" "$(( i + 1 ))" "$e" "$label" "$c50" "$c90"
+                printf "   [%d] %-18s %-18s %s\n" "$(( i + 1 ))" "$e" "$label" "$(price_words "$i")"
             done
             prompt_for ENG_PICK "Choose engine (1-$N_OPTS)" "1"
             if [[ "$ENG_PICK" =~ ^[0-9]+$ ]] && (( ENG_PICK >= 1 && ENG_PICK <= N_OPTS )); then
@@ -131,15 +147,18 @@ while [[ -z "$EXEC_ID" ]]; do
         fi
         CHOSEN_ENGINE="$(echo "$EST" | jq -r ".options[$OPT_IDX].engine         // empty")"
         QUOTE_TOKEN="$(  echo "$EST" | jq -r ".options[$OPT_IDX].quoteToken     // empty")"
-        COST_P50="$(     echo "$EST" | jq -r ".options[$OPT_IDX].costP50Credits // \"?\"")"
-        COST_P90="$(     echo "$EST" | jq -r ".options[$OPT_IDX].costP90Credits // \"?\"")"
+        FREE="$(        echo "$EST" | jq -r ".options[$OPT_IDX].freeSelfTest   // false")"
         BAL="$(  echo "$EST" | jq -r '.balance.credits     // "?"')"
         AVAIL="$(echo "$EST" | jq -r '.balance.available   // "?"')"
         HELD="$( echo "$EST" | jq -r '.balance.heldCredits // "?"')"
         echo
         echo "   Engine:         ${CHOSEN_ENGINE:-?}"
-        echo "   Estimated cost: $COST_P50 CR (P90: $COST_P90 CR)"
-        echo "   Credit balance: $BAL CR (available: $AVAIL, held: $HELD)"
+        if [[ "$FREE" == "true" ]]; then
+            echo "   This run is free (your free self-test of this function)."
+        else
+            echo "   This run costs $(price_words "$OPT_IDX")."
+        fi
+        echo "   Credit balance: $BAL credits (available: $AVAIL, held: $HELD)"
         echo
         prompt_for PROCEED "Proceed with execution? (Y/n)" "Y"
         if [[ -n "$PROCEED" && "${PROCEED,,}" != "y" ]]; then
@@ -152,17 +171,26 @@ while [[ -z "$EXEC_ID" ]]; do
             recheck_or_stop
             continue
         fi
-        warn "Cost estimate unavailable; the platform will auto-reserve credits at trigger time."
+        # A refusal (no price set for this function, not enough credits, an expired
+        # permission) is the platform's own sentence. Show it as it comes: the run
+        # would be refused too.
+        if [[ -n "$EST_ERR" ]]; then
+            err "$EST_ERR"
+            die "Cannot run."
+        fi
+        warn "Could not get the price of this run. The platform still holds the run's price when it starts."
     fi
 
     echo
     info "Triggering execution on permission $JULENNY_PERMISSION_ID..."
+    # A refusal comes back as {"error": ...} and is shown below with the
+    # platform's sentence.
     if [[ -n "$QUOTE_TOKEN" ]]; then
-        RESP="$(curl_jl POST "/api/grants/$JULENNY_PERMISSION_ID/execute" \
+        RESP="$(JL_CURL_REFUSAL_BODY=1 curl_jl POST "/api/grants/$JULENNY_PERMISSION_ID/execute" \
                 -H "Content-Type: application/json" \
                 --data-binary "$(jq -n --argjson ids "$INPUT_IDS" --arg tok "$QUOTE_TOKEN" --arg eng "$CHOSEN_ENGINE" '{inputDatasetIds: $ids, quoteToken: $tok} + (if $eng != "" then {engine: $eng} else {} end)')")"
     else
-        RESP="$(curl_jl POST "/api/grants/$JULENNY_PERMISSION_ID/execute" \
+        RESP="$(JL_CURL_REFUSAL_BODY=1 curl_jl POST "/api/grants/$JULENNY_PERMISSION_ID/execute" \
                 -H "Content-Type: application/json" \
                 --data-binary "$(jq -n --arg eng "$CHOSEN_ENGINE" '(if $eng != "" then {engine: $eng} else {} end)')")"
     fi
@@ -174,24 +202,21 @@ while [[ -z "$EXEC_ID" ]]; do
             continue
         fi
         # The quote is a price lock with a 5 minute life, and the clock starts when
-        # the estimate is fetched, not when the operator answers. Thinking time, or a
+        # the price is fetched, not when the operator answers. Thinking time, or a
         # phone call, should not cost the run: go back and re-quote instead of dying.
         if [[ "$ERR_MSG" == *"Quote token has expired"* ]]; then
             echo
             warn "That quote expired while you were deciding (they last 5 minutes)."
-            warn "Fetching a fresh estimate. Nothing has been charged or held."
+            warn "Fetching the price again. Nothing has been charged or held."
             continue
         fi
-        err "/execute rejected the trigger:"
-        echo "$RESP" | jq . >&2
+        # The platform's own sentence says why (for example no price set, or not
+        # enough credits, with the amounts). Show it as it comes.
+        err "The platform refused the run: ${ERR_MSG:-$RESP}"
         if [[ "$ERR_MSG" == *"has not declared"* ]]; then
             err
             err "That input still needs its owner to run 04-encrypt. Once they do,"
             err "this script can be rerun without changes."
-        fi
-        if [[ "$ERR_MSG" == *redit* || "$ERR_MSG" == *uote* ]]; then
-            err
-            err "Looks credit related: the balance may be insufficient."
         fi
         die "Cannot proceed."
     fi

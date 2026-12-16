@@ -62,6 +62,23 @@ You do NOT have to memorize the sequence. At any point call
 to get your current stage and the exact next verb to call, derived from live
 platform state. The stages below are the reference map.
 
+WAITING ON THE OTHER PARTY: when next_step reports a waiting stage, tell the
+user once what the other party has to do, then call
+  wait_for_partner(permissionId)
+It checks the platform every 15 seconds and returns as soon as this side can
+act again, or after about 45 seconds with stillWaiting: true. Call it again
+until it returns a change. Do not ask the user to tell you when the partner
+has acted.
+
+LARGE TRANSFERS: key shares can be gigabytes. A verb that sends or fetches one
+(publish_keysetup_message, download_keysetup_message, publish_final_keys,
+publish_rotation_key, verify_keys) runs the transfer in the background and, if
+it is not finished within about 20 seconds, returns a transferId instead of its
+result. Then call transfer_status(transferId) until it reports done; its result
+is the verb's result. Do not call the verb again meanwhile (a repeat call joins
+the same transfer), and never read a timeout as the partner not having sent
+their share.
+
 KEY BRANCH POINTS (read these off the function-def and permission):
   - requiredEvalKeys (on the function-def): which evaluation keys keysetup must
     build. "relinearization" is always present; "sum" and "rotation" appear only
@@ -83,7 +100,17 @@ STAGE 0 - DISCOVER
   registry-signed function-def to your workdir (encode_recipe and encrypt read
   it; its signature is verified against the pinned registry key, fail-closed).
 
-STAGE 1 - KEYSETUP (once per permission; both parties contribute)
+STAGE 1 - KEYSETUP (once per collaboration; both parties contribute)
+  Every permission in a collaboration shares its joint key, so a later
+  permission skips this stage. The one exception is stage 'keysetup-augment':
+  the function needs an evaluation key (sum, rotation) the collaboration does
+  not have yet, and only the rounds for that key run, with the secret share you
+  already have. next_step tells you which case you are in.
+  Stage 'keysetup-registering' is not that case: both companies' final keys are
+  in and the platform is still registering them, for a minute or two. Call
+  wait_for_partner; never redo a round because of it. If the stage has not moved
+  on after about 5 minutes, stop and tell the user.
+  For a new collaboration:
   register_signing_key(cryptoContextSpec, signingPublicKey) once per crypto
   context, then build the joint keys round by round:
   keysetup_contribute (public-key share), relin_contribute / relin_combine
@@ -103,8 +130,10 @@ STAGE 2 - PROVIDE INPUTS (each party, for the inputs your role owns)
   blocked until EVERY function-def input is declared by its owning party.
 
 STAGE 3 - RUN
-  The consumer (queryAnalyst role) calls trigger_execution (estimate_execution
-  first if you want a cost preview). Track it with get_execution_status /
+  The consumer (queryAnalyst role) calls trigger_execution. If the user asks what
+  the run costs, estimate_execution returns its fixed price. If the platform
+  refuses the run (for example not enough credits), its message says why: tell
+  the user as it is. Track it with get_execution_status /
   list_executions.
 
 STAGE 4 - DECRYPT (threshold; both parties contribute one partial)
@@ -156,7 +185,7 @@ SOLO SELF-TEST (one company, no partner) - a DIFFERENT sequence
    5. encrypt under the JOINT public key (not the lead's contribution), upload,
       declare_input_dataset. A two-input function needs BOTH inputs from you.
       Use list_workdir_files and ASK THE USER which file is which input.
-   6. estimate_execution, trigger_execution. Internal runs go straight to
+   6. trigger_execution. Internal runs go straight to
       'succeeded' - there is no awaiting-release.
    7. download_result, then partial_decrypt TWICE (once per secret share, with
       lead:true on the one from the 'lead' keypair), then decrypt_result to

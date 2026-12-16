@@ -524,24 +524,52 @@ load_session() {
     mkdir -p "$JL_KEYS_DIR" "$JL_ENV_DIR" "$JL_PEER_DIR"
 }
 
-# -------- account-scoped API key --------
+# -------- account-scoped API key and platform --------
+# account.env remembers this working folder's API key AND the platform that issued it.
+# A key belongs to one platform, so the two are kept together: with only the key saved,
+# a folder used with any other platform fell back to https://julenny.net on every new
+# setup and sent its key to the wrong place.
+#
+# Values are read line by line, never sourced: sourcing would overwrite a
+# JULENNY_API_BASE the operator exported on purpose.
+_account_value() {   # _account_value NAME -> the saved value, or nothing
+    [[ -f "$JL_ACCOUNT_CONFIG" ]] || return 0
+    tr -d '\r' < "$JL_ACCOUNT_CONFIG" \
+        | sed -n "s/^[[:space:]]*$1=\"\{0,1\}\([^\"]*\)\"\{0,1\}[[:space:]]*\$/\1/p" | tail -n 1
+}
+
 # Read the remembered key, if there is one. Returns non-zero when there is nothing to
 # read, so the caller falls through to prompting.
 load_account_key() {
-    [[ -f "$JL_ACCOUNT_CONFIG" ]] || return 1
-    # shellcheck disable=SC1090
-    source "$JL_ACCOUNT_CONFIG"
-    [[ -n "${JULENNY_API_KEY:-}" ]]
+    JULENNY_API_KEY="$(_account_value JULENNY_API_KEY)"
+    [[ -n "$JULENNY_API_KEY" ]]
 }
 
-# Remember the key for this machine. Written 0600 BEFORE the secret goes in, so it is
-# never briefly world-readable on a default umask.
+# The platform this working folder remembers, or nothing.
+saved_account_base() { _account_value JULENNY_API_BASE; }
+
+# The one platform this folder's existing collaborations use, or nothing when there are
+# none or they disagree. Lets a folder set up before the platform was remembered work
+# out its own instead of assuming the default.
+collab_platform_of_folder() {
+    local bases
+    # `|| true`: a new folder has no collaborations, and under pipefail the failed cat
+    # would end the whole setup.
+    bases="$( { cat "$JL_COLLABS_DIR"/*/config.env 2>/dev/null || true; } | tr -d '\r' \
+        | sed -n 's/^[[:space:]]*JULENNY_API_BASE="\{0,1\}\([^"]*\)"\{0,1\}[[:space:]]*$/\1/p' | sort -u)"
+    [[ -n "$bases" && "$(printf '%s\n' "$bases" | wc -l)" -eq 1 ]] && printf '%s' "$bases"
+    return 0
+}
+
+# Remember the key and its platform together. Written 0600 BEFORE the secret goes in, so
+# it is never briefly world-readable on a default umask.
 save_account_key() {
     mkdir -p "$JL_ROOT"
     : > "$JL_ACCOUNT_CONFIG"
     chmod 600 "$JL_ACCOUNT_CONFIG" 2>/dev/null || true
-    printf '# JuLenny account-scoped settings. Delete this file to be asked again.\n' > "$JL_ACCOUNT_CONFIG"
+    printf '# JuLenny account-scoped settings: the API key and the platform it belongs to. Delete this file to be asked again.\n' > "$JL_ACCOUNT_CONFIG"
     printf 'JULENNY_API_KEY="%s"\n' "$JULENNY_API_KEY" >> "$JL_ACCOUNT_CONFIG"
+    printf 'JULENNY_API_BASE="%s"\n' "$JULENNY_API_BASE" >> "$JL_ACCOUNT_CONFIG"
     info "Remembered for future runs: $JL_ACCOUNT_CONFIG (delete it to be asked again)"
 }
 
@@ -553,9 +581,16 @@ curl_jl() {
     # 401, callers pipe it through `jq '.projects // []'`, and the operator is told "no
     # collaborations found" - sent to look for a missing invitation when the real problem
     # is the key. A dev key pasted into a prod run reads exactly like an empty account.
+    #
+    # With JL_CURL_REFUSAL_BODY=1 nothing here exits. A 401/403/404 comes back as
+    # {"error": "..."}, with the platform's own sentence when it gave one; a 5xx prints
+    # its message and returns 1, as does a curl that could not reach the platform.
+    # Inside a command substitution `die` exits the subshell before an `|| echo ...`
+    # fallback can run, so the assignment fails and `set -e` ends the script with the
+    # reason lost. Callers that handle refusals or fall back use this mode.
     local method="$1"; shift
     local path="$1"; shift
-    local out status body nl
+    local out status body nl msg
     nl=$'\n'
     # The -w format is expanded by curl itself, so the backslash stays inside single
     # quotes and bash never interprets it. Kept on one line: continuations here were
@@ -564,15 +599,25 @@ curl_jl() {
     status="${out##*"$nl"}"
     body="${out%"$nl"*}"
     case "$status" in
-        401) die "The platform rejected this API key (401) at $JULENNY_API_BASE.
+        401) msg="The platform rejected this API key (401) at $JULENNY_API_BASE.
      The key is wrong, inactive, or belongs to a different environment.
      A dev key used against prod fails exactly this way." ;;
-        403) die "This API key is not allowed to $method $path (403).
+        403) msg="This API key is not allowed to $method $path (403).
      Its permission group, or the role of the user who created it, is too narrow." ;;
-        404) die "$method $path was not found on $JULENNY_API_BASE (404)." ;;
-        5??) die "The platform returned $status for $method $path. Body: ${body:0:200}" ;;
+        404) msg="$method $path was not found on $JULENNY_API_BASE (404)." ;;
+        5??) msg="The platform returned $status for $method $path. Body: ${body:0:200}" ;;
+        *)   printf '%s' "$body"; return 0 ;;
     esac
-    printf '%s' "$body"
+    [[ "${JL_CURL_REFUSAL_BODY:-}" == 1 ]] || die "$msg"
+    if [[ "$status" == 5?? ]]; then err "$msg"; return 1; fi
+    # A 401 is always about the key, so it keeps this explanation. A 403/404 from a
+    # route that explains itself (an expired permission, a function that is not
+    # active) keeps the platform's sentence.
+    if [[ "$status" != 401 ]] && printf '%s' "$body" | jq -e '.error | strings' > /dev/null 2>&1; then
+        printf '%s' "$body"
+    else
+        jq -n --arg m "$msg" '{error: $m}'
+    fi
 }
 
 # -------- platform interactions --------
@@ -956,8 +1001,9 @@ prompt_secret() {
 # would otherwise be listed twice.
 list_all_my_permissions() {
     local granted received
-    granted="$(curl_jl GET "/api/fhe-permissions?status=active&view=granted"  | jq '[.permissions[]?]')"
-    received="$(curl_jl GET "/api/fhe-permissions?status=active&view=received" | jq '[.permissions[]?]')"
+    # `|| return 1`: a failed fetch must not reach jq as an empty reply.
+    granted="$(curl_jl GET "/api/fhe-permissions?status=active&view=granted"  | jq '[.permissions[]?]')" || return 1
+    received="$(curl_jl GET "/api/fhe-permissions?status=active&view=received" | jq '[.permissions[]?]')" || return 1
     jq -n --argjson a "$granted" --argjson b "$received" \
         '($a + $b) | unique_by(.id)'
 }
@@ -996,7 +1042,8 @@ fetch_permission_state() {
 
 list_collaborations() {
     local resp perms
-    resp="$(curl_jl GET "/api/fhe-projects")"
+    # `|| return 1` on both fetches: a failed one must not reach jq as an empty reply.
+    resp="$(curl_jl GET "/api/fhe-projects")" || return 1
     # The project docs carry NO permission count (the platform never sets
     # one, so reading it would print "null permission(s)"). Derive it from
     # the active-permissions list, grouped by jointKeyId.
@@ -1004,7 +1051,7 @@ list_collaborations() {
     # Counting BOTH directions: a collaboration holding only permissions that run the
     # other way round is not an empty collaboration, and counting one view made it
     # look like one.
-    perms="$(list_all_my_permissions)"
+    perms="$(list_all_my_permissions)" || return 1
     echo "$resp" | jq --argjson perms "$perms" '
         (.projects // []) | map(. as $p | $p + {
             permissionCount: ([$perms[] | select((.jointKeyId // "none") == ($p.jointKeyId // "-"))] | length)

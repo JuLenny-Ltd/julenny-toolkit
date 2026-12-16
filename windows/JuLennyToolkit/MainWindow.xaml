@@ -415,6 +415,11 @@
                                    Style="{StaticResource CaptionTextBlockStyle}"
                                    Foreground="{ThemeResource TextFillColorSecondaryBrush}"
                                    Text="Each function defines one or more named inputs (e.g., 'dataset_a' for the data owner, 'dataset_b' for the analyst). Pick the one matching your role." />
+                        <!-- Inputs with a stated value limit (statedValueLimit): said in advance, never checked -->
+                        <TextBlock x:Name="EncryptStatedLimitNotice"
+                                   TextWrapping="Wrap"
+                                   Visibility="Collapsed"
+                                   Style="{StaticResource BodyStrongTextBlockStyle}" />
 
                         <!-- Inputs that match records (indicator-hash, signature-table): which columns -->
                         <StackPanel x:Name="EncryptColumnsControls" Spacing="8" Visibility="Collapsed">

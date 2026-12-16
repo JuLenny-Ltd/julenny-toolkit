@@ -481,6 +481,7 @@ namespace winrt::JuLennyToolkit::implementation
         EncryptInputNameCombo().Items().Clear();
         EncryptPsiControls().Visibility(Visibility::Collapsed);
         EncryptColumnsControls().Visibility(Visibility::Collapsed);
+        EncryptStatedLimitNotice().Visibility(Visibility::Collapsed);
         try
         {
             std::ifstream in(std::filesystem::path{ path_str });
@@ -537,6 +538,9 @@ namespace winrt::JuLennyToolkit::implementation
         {
             bool is_psi = false;
             bool matches_records = false;
+            // A stated value limit (statedValueLimit on the input, an unsigned field) is said
+            // in advance. Nothing reads or counts the data against it.
+            int64_t stated_limit = 0;
             auto item = EncryptInputNameCombo().SelectedItem().try_as<Controls::ComboBoxItem>();
             if (item)
             {
@@ -554,6 +558,9 @@ namespace winrt::JuLennyToolkit::implementation
                             const auto schema = input.value("schema", std::string{});
                             is_psi = schema == "signature-table";
                             matches_records = is_psi || schema == "indicator-hash";
+                            const auto limit_it = input.find("statedValueLimit");
+                            if (limit_it != input.end() && limit_it->is_number_integer())
+                                stated_limit = limit_it->get<int64_t>();
                             break;
                         }
                     }
@@ -573,11 +580,22 @@ namespace winrt::JuLennyToolkit::implementation
             }
             EncryptPsiControls().Visibility(is_psi ? Visibility::Visible : Visibility::Collapsed);
             EncryptColumnsControls().Visibility(matches_records ? Visibility::Visible : Visibility::Collapsed);
+            if (stated_limit > 0)
+            {
+                EncryptStatedLimitNotice().Text(hstring{ L"This function is limited to "
+                    + std::to_wstring(stated_limit) + L" values per side." });
+                EncryptStatedLimitNotice().Visibility(Visibility::Visible);
+            }
+            else
+            {
+                EncryptStatedLimitNotice().Visibility(Visibility::Collapsed);
+            }
         }
         catch (...)
         {
             EncryptPsiControls().Visibility(Visibility::Collapsed);
             EncryptColumnsControls().Visibility(Visibility::Collapsed);
+            EncryptStatedLimitNotice().Visibility(Visibility::Collapsed);
         }
     }
 

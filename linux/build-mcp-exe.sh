@@ -14,7 +14,7 @@ mkdir -p "$SEA_DIR"
 echo "1/4 install build deps (esbuild, postject)..."
 npm install --no-save esbuild postject >/dev/null
 echo "2/4 bundle ESM TypeScript -> single CJS..."
-npx esbuild src/index.ts --bundle --platform=node --format=cjs --target=node20 \
+npx esbuild src/index.ts --bundle --platform=node --format=cjs --target=node24 \
     --outfile="$SEA_DIR/julenny-mcp.cjs"
 node --check "$SEA_DIR/julenny-mcp.cjs"
 echo "3/4 generate the SEA blob..."

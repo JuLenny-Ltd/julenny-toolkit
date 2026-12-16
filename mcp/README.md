@@ -85,14 +85,16 @@ npm start          # node dist/index.js (stdio)
 ## Tools
 
 Start with `next_step`: given a permission, it reports the current stage and the exact tool
-to call next.
+to call next. When that stage is waiting on the other company, `wait_for_partner` checks the
+platform every 15 seconds and returns as soon as your side can carry on, so nobody has to relay
+between the two sides.
 
 | Area | Tools |
 |---|---|
-| Guidance | `next_step` |
+| Guidance | `next_step`, `wait_for_partner` |
 | Functions and audit | `list_functions`, `get_function_definition`, `get_audit_log` |
 | Collaborations and permissions | `list_collaborations`, `create_collaboration`, `list_permissions_granted`, `list_permissions_received`, `create_permission`, `create_self_test_permission`, `confirm_dataset_size`, `add_executions`, `revoke_permission` |
-| Signing and key setup | `signing_keygen`, `register_signing_key`, `keysetup_contribute`, `relin_contribute`, `relin_combine`, `sum_contribute`, `sum_combine`, `derive_rotation_indices`, `rotation_contribute`, `rotation_combine`, `publish_keysetup_message`, `download_keysetup_message`, `wrap_envelope`, `wrap_final_keys_envelope`, `publish_final_keys`, `publish_rotation_key`, `get_rotation_status`, `fetch_joint_public_key`, `verify_keys` |
+| Signing and key setup | `signing_keygen`, `register_signing_key`, `keysetup_contribute`, `relin_contribute`, `relin_combine`, `sum_contribute`, `sum_combine`, `derive_rotation_indices`, `rotation_contribute`, `rotation_combine`, `publish_keysetup_message`, `download_keysetup_message`, `wrap_envelope`, `wrap_final_keys_envelope`, `publish_final_keys`, `publish_rotation_key`, `get_rotation_status`, `fetch_joint_public_key`, `verify_keys`, `transfer_status` |
 | Your data | `list_workdir_files`, `encode_recipe`, `encrypt`, `upload`, `declare_input_dataset`, `get_declared_datasets`, `send_result_side`, `list_datasets`, `list_collaboration_datasets`, `inspect` |
 | Running | `estimate_execution`, `trigger_execution`, `get_execution_status`, `list_executions` |
 | Results | `release`, `download_result`, `download_partial`, `partial_decrypt`, `decrypt_result`, `resolve_matches`, `resolve_rules` |

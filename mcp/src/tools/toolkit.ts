@@ -387,24 +387,49 @@ export function registerToolkitTools(server: McpServer) {
   );
 
   // ---- relin_combine (auto: deterministic combine into the final relin key) ----
+  //
+  // Every file is optional in the schema and checked here instead. With them required, a
+  // call that misread the verb (most often one passing `round`, as relin_contribute takes)
+  // was rejected by the schema with a bare validation error that never said what this verb
+  // wants. Checked here, the error names each missing file and what it is.
+  const RELIN_COMBINE_FILES: Record<string, string> = {
+    leadRound1: "the LEAD's relin-round1 message",
+    mainRound1: "the MAIN's relin-round1-continue message",
+    leadRound2: "the LEAD's relin-round2 message",
+    mainRound2: "the MAIN's relin-round2 message",
+    jointPk: 'the joint public key',
+    output: 'the output file name for the final relin key',
+  };
   server.tool(
     'relin_combine',
     'Combine the two round-2 relinearization contributions into the FINAL relin key (the one publish_final_keys takes). '
-      + 'Pass both round-2 messages and both round-1 messages; the round-1 pair is combined inside this call. Returns the output path.',
+      + 'Pass both round-2 messages and both round-1 messages; the round-1 pair is combined inside this call. '
+      + 'There is no round: this one call covers both rounds. Returns the output path.',
     {
-      leadRound2: z.string().describe("Workdir-relative file: the LEAD's relin-round2 message"),
-      mainRound2: z.string().describe("Workdir-relative file: the MAIN's relin-round2 message"),
-      ...round1Params,
-      output: z.string().describe('Workdir-relative output file name for the final relin key'),
+      leadRound2: z.string().optional().describe("Workdir-relative file: the LEAD's relin-round2 message"),
+      mainRound2: z.string().optional().describe("Workdir-relative file: the MAIN's relin-round2 message"),
+      leadRound1: round1Params.leadRound1.optional(),
+      mainRound1: round1Params.mainRound1.optional(),
+      jointPk: round1Params.jointPk.optional(),
+      output: z.string().optional().describe('Workdir-relative output file name for the final relin key'),
       contextSpec: z.string().optional().describe('Crypto context spec'),
+      round: z.union([z.string(), z.number()]).optional().describe('Not used: relin_combine takes no round. Accepted only so a call that passes one gets a clear answer.'),
     },
     async (p) => {
       let cleanup: (() => Promise<void>) | undefined;
       try {
-        const leadR2 = resolveInWorkdir(p.leadRound2);
-        const mainR2 = resolveInWorkdir(p.mainRound2);
+        const missing = Object.keys(RELIN_COMBINE_FILES).filter((k) => !(p as Record<string, unknown>)[k]);
+        if (missing.length) {
+          return fail(
+            `relin_combine is missing: ${missing.map((k) => `${k} (${RELIN_COMBINE_FILES[k]})`).join(', ')}. `
+            + 'It takes all four relin messages (leadRound1, mainRound1, leadRound2, mainRound2), the joint public key and an output name, '
+            + `and no round: one call covers both rounds.${p.round !== undefined ? " To make this party's round-2 contribution, use relin_contribute(round=2) instead." : ''}`,
+          );
+        }
+        const leadR2 = resolveInWorkdir(p.leadRound2!);
+        const mainR2 = resolveInWorkdir(p.mainRound2!);
         if (leadR2 === mainR2) return fail(`leadRound2 and mainRound2 are the same file (${p.leadRound2})`);
-        const c = await combineRelinRound1(p.leadRound1, p.mainRound1, p.jointPk, p.contextSpec);
+        const c = await combineRelinRound1(p.leadRound1!, p.mainRound1!, p.jointPk!, p.contextSpec);
         if ('error' in c) return fail(c.error);
         cleanup = c.cleanup;
         const args = [
@@ -413,7 +438,7 @@ export function registerToolkitTools(server: McpServer) {
           '--share-a', leadR2,
           '--share-b', mainR2,
           '--combined-r1', c.path,
-          '--output', resolveInWorkdir(p.output),
+          '--output', resolveInWorkdir(p.output!),
         ];
         if (p.contextSpec) args.push('--context-spec', p.contextSpec);
         args.push('--json');
@@ -464,12 +489,17 @@ export function registerToolkitTools(server: McpServer) {
   );
 
   // ---- sum_combine (auto) ----
+  // The order of the two shares changes the result: combined the other way round, the
+  // same two files give a different key. Both parties must produce the SAME key (the
+  // platform compares them), so the order is fixed by keysetup role, never by "mine first".
   server.tool(
     'sum_combine',
-    'Deterministically combine two sum-key contributions. Returns the output path.',
+    "Deterministically combine the two sum-key contributions into the final sum key. Returns the output path. "
+      + "ORDER MATTERS: shareA is ALWAYS the LEAD's sum-round1 contribution and shareB ALWAYS the MAIN's sum-round1-continue, "
+      + "on both machines. Swapped, the result is a different key that does not match the other party's.",
     {
-      shareA: z.string().describe('Workdir-relative contribution A file name'),
-      shareB: z.string().describe('Workdir-relative contribution B file name'),
+      shareA: z.string().describe("Workdir-relative file: the LEAD's sum-round1 contribution (whichever party you are)"),
+      shareB: z.string().describe("Workdir-relative file: the MAIN's sum-round1-continue contribution (whichever party you are)"),
       jointPk: z.string().describe('Workdir-relative joint public key file name'),
       output: z.string().describe('Workdir-relative output file name'),
       contextSpec: z.string().optional().describe('Crypto context spec'),
@@ -571,12 +601,16 @@ export function registerToolkitTools(server: McpServer) {
   );
 
   // ---- rotation_combine (auto) ----
+  // Order changes the result here too, and the platform completes the rotation setup only
+  // when both parties' combined keys are identical. Same rule as sum_combine.
   server.tool(
     'rotation_combine',
-    'Deterministically combine two rotation-key contributions. Returns the output path.',
+    "Deterministically combine the two rotation-key contributions into the final rotation key. Returns the output path. "
+      + "ORDER MATTERS: shareA is ALWAYS the LEAD's rotation-round1 contribution and shareB ALWAYS the MAIN's rotation-round1-continue, "
+      + "on both machines. Swapped, the result is a different key and the platform never completes the rotation setup.",
     {
-      shareA: z.string().describe('Workdir-relative contribution A file name'),
-      shareB: z.string().describe('Workdir-relative contribution B file name'),
+      shareA: z.string().describe("Workdir-relative file: the LEAD's rotation-round1 contribution (whichever party you are)"),
+      shareB: z.string().describe("Workdir-relative file: the MAIN's rotation-round1-continue contribution (whichever party you are)"),
       jointPk: z.string().describe('Workdir-relative joint public key file name'),
       output: z.string().describe('Workdir-relative output file name'),
       contextSpec: z.string().optional().describe('Crypto context spec'),

@@ -1,6 +1,6 @@
 # Data-consumer: trigger the execution and wait for it to finish.
 #
-# Confirms every function input has a declared dataset, gets a cost estimate,
+# Confirms every function input has a declared dataset, shows the run's price,
 # lets the operator pick an engine and confirm the spend, triggers, then polls
 # until the platform is waiting on the other side's release.
 #
@@ -91,16 +91,27 @@ function Confirm-JlRecheckOrStop {
     exit 0
 }
 
+# What one price-check option costs, in words. priceCredits is the price that is
+# charged; freeSelfTest says when that is 0 because the run is a free self-test.
+function Get-JlPriceWords {
+    param($Option)
+    $free = $false; $price = '?'
+    if ((Test-JlHasProperty $Option 'freeSelfTest') -and $Option.freeSelfTest) { $free = $true }
+    if ((Test-JlHasProperty $Option 'priceCredits') -and $null -ne $Option.priceCredits) { $price = $Option.priceCredits }
+    if ($free) { return 'free (your free self-test of this function)' }
+    return "$price credits"
+}
+
 $execId = ''
 while (-not $execId) {
     $chosenEngine = ''
     $quoteToken = ''
 
     Write-Host ""
-    Write-JlInfo "Estimating execution cost..."
-    # Engine-agnostic estimate: .options[] comes back already filtered to the
+    Write-JlInfo "Checking the price of this run..."
+    # Engine-agnostic price check: .options[] comes back already filtered to the
     # engines THIS account may actually run (GPU only if the plan allows it),
-    # each with its own cost and quoteToken. That is what drives the menu, not
+    # each with its own price and quoteToken. That is what drives the menu, not
     # the function-def's supportedEngines, which is only what it could use in
     # theory.
     $est = Invoke-JlApi POST "/api/grants/$($script:JULENNY_PERMISSION_ID)/estimate" `
@@ -123,8 +134,8 @@ while (-not $execId) {
                     'fideslib-ckks-gpu' { $label = 'GPU (FIDESlib, L4)' }
                     default             { $label = "$e" }
                 }
-                Write-Host ("   [{0}] {1,-18} {2,-18} ~{3} CR (P90: {4} CR)" -f `
-                    ($i + 1), $e, $label, $options[$i].costP50Credits, $options[$i].costP90Credits)
+                Write-Host ("   [{0}] {1,-18} {2,-18} {3}" -f `
+                    ($i + 1), $e, $label, (Get-JlPriceWords $options[$i]))
             }
             $engPick = Read-JlValue "Choose engine (1-$($options.Count))" '1'
             $n = 0
@@ -135,8 +146,7 @@ while (-not $execId) {
 
         $chosenEngine = $options[$optIdx].engine
         $quoteToken   = $options[$optIdx].quoteToken
-        $costP50      = $options[$optIdx].costP50Credits
-        $costP90      = $options[$optIdx].costP90Credits
+        $isFree       = (Test-JlHasProperty $options[$optIdx] 'freeSelfTest') -and $options[$optIdx].freeSelfTest
 
         $bal = '?'; $avail = '?'; $held = '?'
         if ((Test-JlHasProperty $est 'balance') -and $est.balance) {
@@ -147,8 +157,12 @@ while (-not $execId) {
 
         Write-Host ""
         Write-Host "   Engine:         $chosenEngine"
-        Write-Host "   Estimated cost: $costP50 CR (P90: $costP90 CR)"
-        Write-Host "   Credit balance: $bal CR (available: $avail, held: $held)"
+        if ($isFree) {
+            Write-Host "   This run is free (your free self-test of this function)."
+        } else {
+            Write-Host "   This run costs $(Get-JlPriceWords $options[$optIdx])."
+        }
+        Write-Host "   Credit balance: $bal credits (available: $avail, held: $held)"
         Write-Host ""
         $proceed = Read-JlValue "Proceed with execution? (Y/n)" 'Y'
         if ($proceed -notmatch '^[Yy]') {
@@ -158,11 +172,21 @@ while (-not $execId) {
     } else {
         $estErr = ''
         if ($est -and ((Test-JlHasProperty $est 'error'))) { $estErr = $est.error }
+        elseif (-not $est -and $script:JL_LAST_API_STATUS -ge 400 -and $script:JL_LAST_API_STATUS -lt 500) {
+            $estErr = $script:JL_LAST_API_ERROR
+        }
         if (Test-JlNoExecutions $estErr) {
             Confirm-JlRecheckOrStop | Out-Null
             continue
         }
-        Write-JlWarn "Cost estimate unavailable; the platform will auto-reserve credits at trigger time."
+        # A refusal (no price set for this function, not enough credits, an expired
+        # permission) is the platform's own sentence. Show it as it comes: the run
+        # would be refused too.
+        if ($estErr) {
+            Write-JlErr "$estErr"
+            Stop-JlWithError "Cannot run."
+        }
+        Write-JlWarn "Could not get the price of this run. The platform still holds the run's price when it starts."
     }
 
     Write-Host ""
@@ -212,24 +236,26 @@ while (-not $execId) {
             continue
         }
         # The quote is a price lock with a 5 minute life, and the clock starts when
-        # the estimate is fetched, not when the operator answers. Thinking time, or a
+        # the price is fetched, not when the operator answers. Thinking time, or a
         # phone call, should not cost the run: go back and re-quote instead of dying.
         if ($errMsg -like '*Quote token has expired*') {
             Write-Host ""
             Write-JlWarn "That quote expired while you were deciding (they last 5 minutes)."
-            Write-JlWarn "Fetching a fresh estimate. Nothing has been charged or held."
+            Write-JlWarn "Fetching the price again. Nothing has been charged or held."
             continue
         }
-        Write-JlErr "/execute rejected the trigger:"
-        Write-JlErr "  $errMsg"
+        # The platform's own sentence says why (for example no price set, or not
+        # enough credits, with the amounts). Show it as it comes.
+        $why = $errMsg
+        try {
+            $parsed = $errMsg | ConvertFrom-Json
+            if ($parsed -and (Test-JlHasProperty $parsed 'error') -and $parsed.error) { $why = "$($parsed.error)" }
+        } catch { }
+        Write-JlErr "The platform refused the run: $why"
         if ($errMsg -like '*has not declared*') {
             Write-JlErr ""
             Write-JlErr "That input still needs its owner to run 04-encrypt. Once they do,"
             Write-JlErr "this script can be rerun without changes."
-        }
-        if ($errMsg -match 'redit|uote') {
-            Write-JlErr ""
-            Write-JlErr "Looks credit related: the balance may be insufficient."
         }
         Stop-JlWithError "Cannot proceed."
     }

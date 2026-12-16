@@ -46,15 +46,34 @@ else
 fi
 
 # -------- API connection --------
-# An inherited JULENNY_API_BASE is honoured so a run can be pointed at a staging
-# host, but it is announced rather than applied silently: a stale value sends
-# every call to the wrong host, and the only symptom is an empty collaboration
-# list, which reads as "you have no collaborations".
-JULENNY_API_BASE="${JULENNY_API_BASE:-https://julenny.net}"
-if [[ "$JULENNY_API_BASE" != "https://julenny.net" ]]; then
-    warn "Using a non-default platform host from JULENNY_API_BASE:"
-    warn "    $JULENNY_API_BASE"
-    warn "Unset JULENNY_API_BASE to use https://julenny.net."
+# Which platform, in this order:
+#   1. JULENNY_API_BASE in the environment: an explicit choice, always announced.
+#   2. The platform this working folder remembers beside its API key (account.env).
+#   3. The one platform this folder's existing collaborations use: a folder set up
+#      before the platform was remembered. It is remembered from now on.
+#   4. https://julenny.net.
+# A wrong value sends every call to the wrong host, and the only symptoms are an empty
+# collaboration list or a refused key, so anything but the default is shown.
+FOLDER_BASE="$(saved_account_base)"
+[[ -n "$FOLDER_BASE" ]] || FOLDER_BASE="$(collab_platform_of_folder)"
+if [[ -n "${JULENNY_API_BASE:-}" ]]; then
+    if [[ "$JULENNY_API_BASE" != "https://julenny.net" ]]; then
+        warn "Using a non-default platform host from JULENNY_API_BASE:"
+        warn "    $JULENNY_API_BASE"
+        [[ -n "$FOLDER_BASE" ]] || warn "Unset JULENNY_API_BASE to use https://julenny.net."
+    fi
+    if [[ -n "$FOLDER_BASE" && "$FOLDER_BASE" != "$JULENNY_API_BASE" ]]; then
+        warn "This working folder belongs to $FOLDER_BASE: its API key and collaborations come from there."
+        warn "JULENNY_API_BASE points at $JULENNY_API_BASE instead, so the key will probably be refused."
+        warn "Unset JULENNY_API_BASE, or point JULENNY_WORKDIR at that platform's working folder."
+    fi
+elif [[ -n "$FOLDER_BASE" ]]; then
+    JULENNY_API_BASE="$FOLDER_BASE"
+    if [[ "$JULENNY_API_BASE" != "https://julenny.net" ]]; then
+        info "Platform remembered by this working folder: $JULENNY_API_BASE"
+    fi
+else
+    JULENNY_API_BASE="https://julenny.net"
 fi
 
 # A key already exported in the environment wins, so the operator can supply it
@@ -67,6 +86,11 @@ if [[ -n "${JULENNY_API_KEY:-}" ]]; then
 elif load_account_key; then
     info "Using the API key remembered for this machine (${#JULENNY_API_KEY} characters)."
     info "Delete $JL_ACCOUNT_CONFIG to be asked again."
+    # A folder that saved its key before the platform was remembered: once its own
+    # collaborations say which platform it is, and that is the one in use, keep it.
+    if [[ -z "$(saved_account_base)" && -n "$FOLDER_BASE" && "$FOLDER_BASE" == "$JULENNY_API_BASE" ]]; then
+        save_account_key
+    fi
 else
     if (( JL_SIDE_KNOWN )); then
         prompt_secret JULENNY_API_KEY "${JL_OUR_LABEL}'s API key (starts with sk_live_)"
@@ -99,6 +123,11 @@ case "${JULENNY_OUR_SIDE:-}" in
 esac
 
 step "Fetching your collaborations..."
+# Check the key once, in THIS shell, before anything reads the platform inside $(...).
+# curl_jl stops the run on a refused key, but inside a command substitution its exit only
+# ends that substitution: the setup carried on, every later call repeated the same 401,
+# and jq then failed on the empty replies. Here a refused key stops it with one message.
+curl_jl GET "/api/fhe-projects" > /dev/null
 ALL_PROJECTS="$(list_collaborations)"
 # yourPermissionRoles (dataOwner/dataConsumer per collab) is the primary signal that
 # this account already holds a permission of its role here; permissionCount, derived

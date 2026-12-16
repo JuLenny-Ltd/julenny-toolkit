@@ -206,6 +206,29 @@ function Invoke-JlPhase {
     }
 }
 
+# ---------------- Do these scripts belong to the installed toolkit? ----------------
+# The scripts are copied out of the install folder into a folder the user owns, so an
+# upgrade replaces the toolkit but leaves this copy as it was, and an older copy can
+# call options the new toolkit no longer has. The helper that copies them records the
+# toolkit version they came with; a folder without that record is the source tree, not
+# a copy. Twin of driver.sh.
+$scriptsRoot = Split-Path -Parent $here
+$versionFile = Join-Path $scriptsRoot '.toolkit-version'
+if (Test-Path -LiteralPath $versionFile) {
+    $cameWith = ((Get-Content -LiteralPath $versionFile -Raw) -replace '\s', '')
+    $installed = ''
+    $cli = Get-Command julenny-toolkit -ErrorAction SilentlyContinue
+    if ($cli) {
+        try { $installed = ((& $cli.Source --version 2>$null | Select-Object -First 1) -split '\s+')[-1] } catch { $installed = '' }
+    }
+    if ($cameWith -and $installed -and $cameWith -ne $installed) {
+        $helper = Join-Path (Split-Path -Parent $cli.Source) 'julenny-toolkit-scripts.ps1'
+        Write-JlWarn "These scripts came with toolkit $cameWith, but toolkit $installed is installed."
+        Write-JlWarn "Older scripts can call options the installed toolkit no longer has. Copy them again:"
+        Write-JlWarn "    powershell -ExecutionPolicy Bypass -File `"$helper`" -Dest `"$scriptsRoot`" -Force"
+    }
+}
+
 # ---------------- Interactive front matter ----------------
 $sessionExists = $false
 $currentPerm = ''
@@ -245,6 +268,16 @@ Write-Host "============================================================"
 # Twin of driver.sh.
 Write-Host " JULENNY RUN: what would you like to do?"
 Write-Host "============================================================"
+# Which platform and which working folder this run uses, before anything else. One copy
+# of the scripts can serve several working folders (one per platform), chosen by a saved
+# setting or JULENNY_WORKDIR, so the folder alone does not say which platform you are on.
+# The platform is the open collaboration's own; with none open yet it is the one a new
+# setup would use. Twin of driver.sh.
+$menuPlatform = if ($sessionExists -and $script:JULENNY_API_BASE) { $script:JULENNY_API_BASE }
+                elseif ($env:JULENNY_API_BASE) { $env:JULENNY_API_BASE }
+                else { 'https://julenny.net' }
+Write-Host " Platform:           $menuPlatform"
+Write-Host " Working folder:     $($script:JL_ROOT)"
 
 if ($sessionExists) {
     if ($script:JL_SIDE_KNOWN) {

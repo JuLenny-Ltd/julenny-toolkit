@@ -7,6 +7,8 @@
 // into a Context to enable EvalMult / EvalSum).
 
 #include <cstddef>
+#include <cstdint>
+#include <filesystem>
 #include <memory>
 #include <span>
 #include <vector>
@@ -32,6 +34,12 @@ public:
     std::vector<std::byte> serialize() const;
     static EvalKey deserialize(const Context& ctx, std::span<const std::byte> bytes);
 
+    // The same bytes as serialize() / deserialize(), written to or read from a
+    // file directly, with no whole copy of the file in memory. save_file writes
+    // <path>.julenny-partial and renames it when complete; it returns the file size.
+    std::uint64_t save_file(const std::filesystem::path& path) const;
+    static EvalKey load_file(const Context& ctx, const std::filesystem::path& path);
+
 private:
     friend class Context;
     struct Impl;
@@ -53,6 +61,12 @@ public:
 
     std::vector<std::byte> serialize() const;
     static SumKeyMap deserialize(const Context& ctx, std::span<const std::byte> bytes);
+
+    // File forms of serialize() / deserialize(), as for EvalKey. To combine or
+    // extend a key set without holding it whole, use the Context *_file
+    // functions, which go one key at a time.
+    std::uint64_t save_file(const std::filesystem::path& path) const;
+    static SumKeyMap load_file(const Context& ctx, const std::filesystem::path& path);
 
 private:
     friend class Context;
@@ -79,6 +93,12 @@ public:
 
     std::vector<std::byte> serialize() const;
     static RotationKeyMap deserialize(const Context& ctx, std::span<const std::byte> bytes);
+
+    // File forms of serialize() / deserialize(), as for EvalKey. To combine or
+    // extend a key set without holding it whole, use the Context *_file
+    // functions, which go one key at a time.
+    std::uint64_t save_file(const std::filesystem::path& path) const;
+    static RotationKeyMap load_file(const Context& ctx, const std::filesystem::path& path);
 
 private:
     friend class Context;

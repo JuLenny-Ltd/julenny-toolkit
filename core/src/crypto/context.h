@@ -3,6 +3,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <filesystem>
 #include <memory>
 #include <optional>
 #include <span>
@@ -152,6 +153,46 @@ public:
     RotationKeyMap rotation_combine(const RotationKeyMap& a, const RotationKeyMap& b,
                                      const PublicKey& joint_pk) const;
     void install_rotation_keys(const RotationKeyMap& final_map);
+
+    // SUM AND ROTATION KEYS, FILE TO FILE, ONE KEY AT A TIME
+    //
+    // A sum or rotation key set holds one large key per automorphism index, so
+    // a whole set can need more memory than a customer machine has free. These
+    // functions do the same steps as the in-memory ones above, but read their
+    // key-set inputs and write their output one key at a time: memory holds a
+    // few keys, never a whole set. The files have the same format as
+    // serialize(); a combine writes exactly the bytes that serialize() of
+    // sum_combine / rotation_combine would. Contributions draw fresh randomness,
+    // so they match in format and size, not in bytes.
+    //
+    // Each function first checks that the machine has enough free memory for
+    // the step and throws InsufficientMemoryError (crypto/free_memory.h) if it
+    // has not. The output is written to <out>.julenny-partial and renamed when
+    // complete. Each returns the size of the file written.
+    //
+    // The combines fail when the two shares do not hold the same key indices.
+    std::uint64_t sum_round1_initial_file(const SecretKey& sk,
+                                          const std::filesystem::path& out) const;
+    std::uint64_t sum_round1_continue_file(const SecretKey& sk,
+                                           const std::filesystem::path& prev,
+                                           const PublicKey& joint_pk,
+                                           const std::filesystem::path& out) const;
+    std::uint64_t sum_combine_files(const std::filesystem::path& a,
+                                    const std::filesystem::path& b,
+                                    const PublicKey& joint_pk,
+                                    const std::filesystem::path& out) const;
+    std::uint64_t rotation_round1_initial_file(const SecretKey& sk,
+                                               const std::vector<int32_t>& indices,
+                                               const std::filesystem::path& out) const;
+    std::uint64_t rotation_round1_continue_file(const SecretKey& sk,
+                                                const std::filesystem::path& prev,
+                                                const std::vector<int32_t>& indices,
+                                                const PublicKey& joint_pk,
+                                                const std::filesystem::path& out) const;
+    std::uint64_t rotation_combine_files(const std::filesystem::path& a,
+                                         const std::filesystem::path& b,
+                                         const PublicKey& joint_pk,
+                                         const std::filesystem::path& out) const;
 
     // --- Homomorphic operations (require eval keys installed) ---
     Ciphertext eval_mult(const Ciphertext& a, const Ciphertext& b) const;

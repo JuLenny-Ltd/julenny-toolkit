@@ -22,6 +22,7 @@ if(FHE_TOOLKIT_USE_OPENFHE)
         crypto/keys_test.cpp
         crypto/ciphertext_test.cpp
         crypto/multiparty_test.cpp
+        crypto/key_stream_test.cpp
         crypto/context_spec_test.cpp
         psi/itemized_result_test.cpp
     )

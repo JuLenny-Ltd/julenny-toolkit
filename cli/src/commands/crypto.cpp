@@ -25,6 +25,7 @@
 #include <nlohmann/json.hpp>
 
 #include "crypto/context.h"
+#include "crypto/file_io.h"
 #include "crypto/keys.h"
 #include "crypto/ciphertext.h"
 #include "crypto/eval_keys.h"
@@ -72,13 +73,13 @@ values_as_int64(const fhe_toolkit::crypto::PlaintextPacked& pt,
     return pt.values();
 }
 
-// Every output is written to "<name>.partial" first and takes its real name only once it is
-// complete, so a step that fails part-way (out of memory, a full disk) never leaves a file that
+// Every output is written to "<name>.julenny-partial" first and takes its real name only once it
+// is complete, so a step that fails part-way (out of memory, a full disk) never leaves a file that
 // looks finished. The scripts and the connector skip work whose output already exists.
 void write_file_safely(const std::filesystem::path& path, const char* data, std::size_t size,
                        bool binary) {
-    auto partial = path;
-    partial += ".partial";
+    fhe_toolkit::crypto::detail::remove_stale_partials(path);
+    const auto partial = fhe_toolkit::crypto::detail::partial_path(path);
     std::error_code ignored;
     {
         std::ofstream out(partial, binary ? (std::ios::binary | std::ios::trunc) : std::ios::trunc);
@@ -2038,28 +2039,25 @@ int run_crypto_relin_contribute(const CryptoRelinContributeArgs& args) {
     }
 
     Context ctx(*spec);
-    auto sk_bytes = read_bytes(args.secret_key_path);
-    auto sk = fhe_toolkit::crypto::SecretKey::deserialize(ctx, sk_bytes);
+    auto sk = fhe_toolkit::crypto::SecretKey::deserialize(ctx, read_bytes(args.secret_key_path));
 
+    // Inputs are read straight from their files and freed at the end of their
+    // branch, before the output is written.
     fhe_toolkit::crypto::EvalKey out;
     if (args.round == 1 && args.role == "lead") {
         out = ctx.relin_round1_initial(sk);
     } else if (args.round == 1 && args.role == "main") {
-        auto prev_bytes = read_bytes(args.peer_share_path);
-        auto prev = fhe_toolkit::crypto::EvalKey::deserialize(ctx, prev_bytes);
+        auto prev = fhe_toolkit::crypto::EvalKey::load_file(ctx, args.peer_share_path);
         out = ctx.relin_round1_continue(sk, prev);
     } else {  // round 2
-        auto c1_bytes = read_bytes(args.combined_r1_path);
-        auto c1 = fhe_toolkit::crypto::EvalKey::deserialize(ctx, c1_bytes);
-        auto jpk_bytes = read_bytes(args.joint_pk_path);
-        auto jpk = fhe_toolkit::crypto::PublicKey::deserialize(ctx, jpk_bytes);
+        auto c1 = fhe_toolkit::crypto::EvalKey::load_file(ctx, args.combined_r1_path);
+        auto jpk = fhe_toolkit::crypto::PublicKey::deserialize(ctx, read_bytes(args.joint_pk_path));
         out = ctx.relin_round2(sk, c1, jpk);
     }
 
-    auto out_bytes = out.serialize();
     const fs::path out_path(args.output_path);
     if (out_path.has_parent_path()) fs::create_directories(out_path.parent_path());
-    write_bytes(out_path, out_bytes);
+    const std::uint64_t out_bytes = out.save_file(out_path);
 
     if (args.emit_json) {
         json j;
@@ -2068,14 +2066,14 @@ int run_crypto_relin_contribute(const CryptoRelinContributeArgs& args) {
         j["round"]        = args.round;
         if (args.round == 1) j["role"] = args.role;
         j["outputPath"]   = out_path.string();
-        j["outputBytes"]  = out_bytes.size();
+        j["outputBytes"]  = out_bytes;
         std::cout << j.dump(2) << "\n";
     } else {
         std::cout << "Relinearization key contribution (round " << args.round;
         if (args.round == 1) std::cout << ", role " << args.role;
         std::cout << ").\n";
         std::cout << "  Output: " << out_path.string()
-                  << " (" << out_bytes.size() << " bytes)\n";
+                  << " (" << out_bytes << " bytes)\n";
         std::cout << "\nUpload this file to the platform's keysetup endpoint for the\n";
         std::cout << "current sub-round, then wait for the peer's contribution and\n";
         std::cout << "the combined output before advancing to the next sub-round.\n";
@@ -2113,22 +2111,25 @@ int run_crypto_relin_combine(const CryptoRelinCombineArgs& args) {
     }
 
     Context ctx(*spec);
-    auto a = fhe_toolkit::crypto::EvalKey::deserialize(ctx, read_bytes(args.share_a_path));
-    auto b = fhe_toolkit::crypto::EvalKey::deserialize(ctx, read_bytes(args.share_b_path));
 
+    // The two shares are read straight from their files and freed as soon as
+    // the combined key exists, before it is written.
     fhe_toolkit::crypto::EvalKey out;
-    if (args.round == 1) {
-        auto jpk = fhe_toolkit::crypto::PublicKey::deserialize(ctx, read_bytes(args.joint_pk_path));
-        out = ctx.relin_combine_round1(a, b, jpk);
-    } else {
-        auto c1 = fhe_toolkit::crypto::EvalKey::deserialize(ctx, read_bytes(args.combined_r1_path));
-        out = ctx.relin_combine_round2(a, b, c1);
+    {
+        auto a = fhe_toolkit::crypto::EvalKey::load_file(ctx, args.share_a_path);
+        auto b = fhe_toolkit::crypto::EvalKey::load_file(ctx, args.share_b_path);
+        if (args.round == 1) {
+            auto jpk = fhe_toolkit::crypto::PublicKey::deserialize(ctx, read_bytes(args.joint_pk_path));
+            out = ctx.relin_combine_round1(a, b, jpk);
+        } else {
+            auto c1 = fhe_toolkit::crypto::EvalKey::load_file(ctx, args.combined_r1_path);
+            out = ctx.relin_combine_round2(a, b, c1);
+        }
     }
 
-    auto out_bytes = out.serialize();
     const fs::path out_path(args.output_path);
     if (out_path.has_parent_path()) fs::create_directories(out_path.parent_path());
-    write_bytes(out_path, out_bytes);
+    const std::uint64_t out_bytes = out.save_file(out_path);
 
     if (args.emit_json) {
         json j;
@@ -2137,13 +2138,13 @@ int run_crypto_relin_combine(const CryptoRelinCombineArgs& args) {
         j["round"]       = args.round;
         j["combineKind"] = (args.round == 1) ? "intermediate" : "final";
         j["outputPath"]  = out_path.string();
-        j["outputBytes"] = out_bytes.size();
+        j["outputBytes"] = out_bytes;
         std::cout << j.dump(2) << "\n";
     } else {
         std::cout << "Relinearization key " << (args.round == 1 ? "round-1 intermediate" : "final")
                   << " combine.\n";
         std::cout << "  Output: " << out_path.string()
-                  << " (" << out_bytes.size() << " bytes)\n";
+                  << " (" << out_bytes << " bytes)\n";
         std::cout << "\nUpload this (or its hash) to the platform for byte-equality\n";
         std::cout << "verification against the peer's independently-computed combine.\n";
     }
@@ -2181,19 +2182,17 @@ int run_crypto_sum_contribute(const CryptoSumContributeArgs& args) {
     Context ctx(*spec);
     auto sk = fhe_toolkit::crypto::SecretKey::deserialize(ctx, read_bytes(args.secret_key_path));
 
-    fhe_toolkit::crypto::SumKeyMap out;
-    if (args.role == "lead") {
-        out = ctx.sum_round1_initial(sk);
-    } else {
-        auto prev = fhe_toolkit::crypto::SumKeyMap::deserialize(ctx, read_bytes(args.peer_share_path));
-        auto jpk = fhe_toolkit::crypto::PublicKey::deserialize(ctx, read_bytes(args.joint_pk_path));
-        out = ctx.sum_round1_continue(sk, prev, jpk);
-    }
-
-    auto out_bytes = out.serialize();
+    // A sum key set is large: it is made, and the peer's share read, one key
+    // at a time, straight to and from the files.
     const fs::path out_path(args.output_path);
     if (out_path.has_parent_path()) fs::create_directories(out_path.parent_path());
-    write_bytes(out_path, out_bytes);
+    std::uint64_t out_bytes = 0;
+    if (args.role == "lead") {
+        out_bytes = ctx.sum_round1_initial_file(sk, out_path);
+    } else {
+        auto jpk = fhe_toolkit::crypto::PublicKey::deserialize(ctx, read_bytes(args.joint_pk_path));
+        out_bytes = ctx.sum_round1_continue_file(sk, args.peer_share_path, jpk, out_path);
+    }
 
     if (args.emit_json) {
         json j;
@@ -2201,12 +2200,12 @@ int run_crypto_sum_contribute(const CryptoSumContributeArgs& args) {
         j["keyType"]     = "sum";
         j["role"]        = args.role;
         j["outputPath"]  = out_path.string();
-        j["outputBytes"] = out_bytes.size();
+        j["outputBytes"] = out_bytes;
         std::cout << j.dump(2) << "\n";
     } else {
         std::cout << "Sum key contribution (role " << args.role << ").\n";
         std::cout << "  Output: " << out_path.string()
-                  << " (" << out_bytes.size() << " bytes)\n";
+                  << " (" << out_bytes << " bytes)\n";
         std::cout << "\nUpload this to the platform for the peer to download.\n";
     }
     return 0;
@@ -2230,15 +2229,14 @@ int run_crypto_sum_combine(const CryptoSumCombineArgs& args) {
     }
 
     Context ctx(*spec);
-    auto a = fhe_toolkit::crypto::SumKeyMap::deserialize(ctx, read_bytes(args.share_a_path));
-    auto b = fhe_toolkit::crypto::SumKeyMap::deserialize(ctx, read_bytes(args.share_b_path));
     auto jpk = fhe_toolkit::crypto::PublicKey::deserialize(ctx, read_bytes(args.joint_pk_path));
 
-    auto out = ctx.sum_combine(a, b, jpk);
-    auto out_bytes = out.serialize();
+    // The two shares are combined one key at a time, straight from and to the
+    // files; the output is byte for byte the in-memory combine's.
     const fs::path out_path(args.output_path);
     if (out_path.has_parent_path()) fs::create_directories(out_path.parent_path());
-    write_bytes(out_path, out_bytes);
+    const std::uint64_t out_bytes =
+        ctx.sum_combine_files(args.share_a_path, args.share_b_path, jpk, out_path);
 
     if (args.emit_json) {
         json j;
@@ -2246,12 +2244,12 @@ int run_crypto_sum_combine(const CryptoSumCombineArgs& args) {
         j["keyType"]     = "sum";
         j["combineKind"] = "final";
         j["outputPath"]  = out_path.string();
-        j["outputBytes"] = out_bytes.size();
+        j["outputBytes"] = out_bytes;
         std::cout << j.dump(2) << "\n";
     } else {
         std::cout << "Sum key final combine.\n";
         std::cout << "  Output: " << out_path.string()
-                  << " (" << out_bytes.size() << " bytes)\n";
+                  << " (" << out_bytes << " bytes)\n";
         std::cout << "\nUpload this (or its hash) to the platform for byte-equality\n";
         std::cout << "verification against the peer's independently-computed combine.\n";
     }
@@ -2328,19 +2326,17 @@ int run_crypto_rotation_contribute(const CryptoRotationContributeArgs& args) {
     Context ctx(*spec);
     auto sk = fhe_toolkit::crypto::SecretKey::deserialize(ctx, read_bytes(args.secret_key_path));
 
-    fhe_toolkit::crypto::RotationKeyMap out;
-    if (args.role == "lead") {
-        out = ctx.rotation_round1_initial(sk, indices);
-    } else {
-        auto prev = fhe_toolkit::crypto::RotationKeyMap::deserialize(ctx, read_bytes(args.peer_share_path));
-        auto jpk = fhe_toolkit::crypto::PublicKey::deserialize(ctx, read_bytes(args.joint_pk_path));
-        out = ctx.rotation_round1_continue(sk, prev, indices, jpk);
-    }
-
-    auto out_bytes = out.serialize();
+    // Made, and the peer's share read, one key at a time, straight to and
+    // from the files.
     const fs::path out_path(args.output_path);
     if (out_path.has_parent_path()) fs::create_directories(out_path.parent_path());
-    write_bytes(out_path, out_bytes);
+    std::uint64_t out_bytes = 0;
+    if (args.role == "lead") {
+        out_bytes = ctx.rotation_round1_initial_file(sk, indices, out_path);
+    } else {
+        auto jpk = fhe_toolkit::crypto::PublicKey::deserialize(ctx, read_bytes(args.joint_pk_path));
+        out_bytes = ctx.rotation_round1_continue_file(sk, args.peer_share_path, indices, jpk, out_path);
+    }
 
     if (args.emit_json) {
         json j;
@@ -2349,13 +2345,13 @@ int run_crypto_rotation_contribute(const CryptoRotationContributeArgs& args) {
         j["role"]        = args.role;
         j["indexCount"]  = indices.size();
         j["outputPath"]  = out_path.string();
-        j["outputBytes"] = out_bytes.size();
+        j["outputBytes"] = out_bytes;
         std::cout << j.dump(2) << "\n";
     } else {
         std::cout << "Rotation key contribution (role " << args.role << ", "
                   << indices.size() << " indices).\n";
         std::cout << "  Output: " << out_path.string()
-                  << " (" << out_bytes.size() << " bytes)\n";
+                  << " (" << out_bytes << " bytes)\n";
         std::cout << "\nUpload this to the platform for the peer to download.\n";
     }
     return 0;
@@ -2379,15 +2375,14 @@ int run_crypto_rotation_combine(const CryptoRotationCombineArgs& args) {
     }
 
     Context ctx(*spec);
-    auto a = fhe_toolkit::crypto::RotationKeyMap::deserialize(ctx, read_bytes(args.share_a_path));
-    auto b = fhe_toolkit::crypto::RotationKeyMap::deserialize(ctx, read_bytes(args.share_b_path));
     auto jpk = fhe_toolkit::crypto::PublicKey::deserialize(ctx, read_bytes(args.joint_pk_path));
 
-    auto out = ctx.rotation_combine(a, b, jpk);
-    auto out_bytes = out.serialize();
+    // Combined one key at a time, straight from and to the files; the output
+    // is byte for byte the in-memory combine's.
     const fs::path out_path(args.output_path);
     if (out_path.has_parent_path()) fs::create_directories(out_path.parent_path());
-    write_bytes(out_path, out_bytes);
+    const std::uint64_t out_bytes =
+        ctx.rotation_combine_files(args.share_a_path, args.share_b_path, jpk, out_path);
 
     if (args.emit_json) {
         json j;
@@ -2395,12 +2390,12 @@ int run_crypto_rotation_combine(const CryptoRotationCombineArgs& args) {
         j["keyType"]     = "rotation";
         j["combineKind"] = "final";
         j["outputPath"]  = out_path.string();
-        j["outputBytes"] = out_bytes.size();
+        j["outputBytes"] = out_bytes;
         std::cout << j.dump(2) << "\n";
     } else {
         std::cout << "Rotation key final combine.\n";
         std::cout << "  Output: " << out_path.string()
-                  << " (" << out_bytes.size() << " bytes)\n";
+                  << " (" << out_bytes << " bytes)\n";
         std::cout << "\nUpload this (or its hash) to the platform for byte-equality\n";
         std::cout << "verification against the peer's independently-computed combine.\n";
     }

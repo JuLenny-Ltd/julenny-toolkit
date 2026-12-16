@@ -49,7 +49,7 @@ Options:
   --dest <path>     Where to copy the scripts. Default: ~/julenny-scripts
   --workdir <path>  The JuLenny working folder; sample data lands in its samples/
                     subfolder. Default: the folder the toolkit already uses.
-  --force           Overwrite a non-empty destination.
+  --force           Replace a non-empty destination (the old copy is kept beside it).
   --yes             Skip the final confirmation.
   -h, --help        Show this help.
 
@@ -91,7 +91,7 @@ fi
 
 if [[ -e "$DEST" && -n "$(ls -A "$DEST" 2>/dev/null || true)" ]] && ! $FORCE; then
     die "$DEST exists and is not empty.
-Pass --force to overwrite it, or choose a different folder."
+Pass --force to replace it (the old copy is kept beside it), or choose a different folder."
 fi
 
 # ---------- working folder ----------
@@ -111,10 +111,40 @@ fi
 [[ "$WORKDIR" == "~"* ]] && WORKDIR="${HOME}${WORKDIR#\~}"
 SAMPLES_DEST="$WORKDIR/samples"
 
+# ---------- replacing an existing copy ----------
+# A non-empty destination (allowed only with --force) is replaced cleanly: the old copy
+# is moved aside, then the new one is copied into an empty folder. Copying over it left
+# files that a newer version removed or renamed, and they could still be run. Moved
+# aside, not deleted, because the scripts are the user's to edit.
+OLD_COPY=""
+if [[ -e "$DEST" && -n "$(ls -A "$DEST" 2>/dev/null || true)" ]]; then
+    # Work from the folder's clean absolute path, not the text as typed: "foo/.." is
+    # foo's parent, and "foo/" would put the old copy at "foo/.old-...", inside the
+    # folder being moved. Logical, not -P, so a symlinked DEST moves the link itself.
+    _dest_abs="$(cd "$DEST" 2>/dev/null && pwd)" || die "$DEST is not a folder that can be opened."
+    DEST="$_dest_abs"
+    _real() { (cd "$1" 2>/dev/null && pwd -P); }
+    _dest_real="$(_real "$DEST")"
+    _home_real="$(_real "$HOME")"
+    _work_real="$(_real "$WORKDIR")"
+    # Never move a folder that is more than a scripts copy.
+    if [[ "$_dest_real" == "/" || "$_dest_real" == "$_home_real" ]] \
+        || [[ -n "$_work_real" && ( "$_work_real" == "$_dest_real" || "$_work_real" == "$_dest_real"/* ) ]]; then
+        die "Not replacing $DEST: it is your home folder or holds the working folder.
+Choose a folder that holds only the scripts."
+    fi
+    OLD_COPY="$DEST.old-$(date +%Y%m%d-%H%M%S)"
+    # Two runs in the same second would reuse the name, and mv onto an existing folder
+    # moves the copy INSIDE it. Pick the next free name instead.
+    _base="$OLD_COPY"; _n=2
+    while [[ -e "$OLD_COPY" ]]; do OLD_COPY="$_base-$_n"; _n=$((_n + 1)); done
+fi
+
 # ---------- confirm ----------
 if ! $ASSUME_YES; then
     echo
     echo "  scripts:     $DEST"
+    [[ -n "$OLD_COPY" ]] && echo "  old copy:    moved to $OLD_COPY"
     echo "  sample data: $SAMPLES_DEST"
     echo
     read -r -p "Proceed? [Y/n]: " _ok
@@ -128,6 +158,10 @@ fi
 # Copy the whole tree, then drop what this machine cannot run. Pruning rather than
 # enumerating what to include means a newly added shared file is picked up
 # automatically instead of being silently left behind.
+if [[ -n "$OLD_COPY" ]]; then
+    mv "$DEST" "$OLD_COPY"
+    info "Previous copy moved to $OLD_COPY. Delete it once you have kept any changes you made there."
+fi
 mkdir -p "$DEST"
 cp -R "$SRC"/. "$DEST"/
 chmod -R u+w "$DEST"
@@ -148,6 +182,13 @@ find "$DEST" -name '*.ps1' -delete
 
 find "$DEST" -name '*.sh' -exec chmod +x {} +
 
+# Record which toolkit these scripts came with. An upgrade replaces the toolkit but not
+# this copy, and run.sh compares the two at every start, so an out-of-date copy says so
+# instead of failing on an option the new toolkit no longer has.
+if _ver="$(julenny-toolkit --version 2>/dev/null | awk '{print $NF}')" && [[ -n "$_ver" ]]; then
+    printf '%s\n' "$_ver" > "$DEST/.toolkit-version"
+fi
+
 # ---------- place the sample data in the working folder ----------
 # Overwrite rather than skip. These are shipped fixtures, not the operator's own data,
 # and a stale one is the failure this move exists to prevent. The operator's own files
@@ -166,43 +207,19 @@ fi
 echo
 success "Scripts installed to $DEST"
 
-# List what was actually copied, and give a command that can be pasted as-is.
-# A "<scenario>" placeholder is not a next step; the operator should not have to
-# go and work out what the options are.
-_scenarios=()
-for _d in "$DEST"/*/; do
-    _name="$(basename "$_d")"
-    [[ "$_name" == "_core" || "$_name" == "samples" ]] && continue
-    _scenarios+=("$_name")
-done
-
-echo
-echo "${B}Scenarios available${RST}"
-for _name in "${_scenarios[@]}"; do
-    if [[ "$_name" == "joint-record-overlap" ]]; then
-        echo "  $_name   (simplest: exact whole-number answers)"
-    else
-        echo "  $_name"
-    fi
-done
-
-# Prefer joint-record-overlap for the worked example: BFV, so the answer is an
-# exact integer the operator can check by hand.
-_first="joint-record-overlap"
-if [[ ! -d "$DEST/$_first" ]]; then
-    _first="${_scenarios[0]:-<scenario>}"
-fi
-
+# A command that can be pasted as-is. The scripts are one set at the top of $DEST for
+# every function (the function comes from the permission picked), so there is no
+# per-function folder to change into.
 echo
 echo "${B}To start${RST}"
-echo "  cd $DEST/$_first"
+echo "  cd $DEST"
 echo "  ./run.sh"
 echo
 info "run.sh is menu-driven and resumes wherever you left off. It waits when it"
-info "needs the other side to act. It does not ask which side you are: that comes"
-info "from the permission you pick."
-info "Each scenario's README.md gives its sample data and the expected answer, so"
-info "you can confirm the result is correct. $DEST/README.md has the full phase breakdown."
+info "needs the other side to act. It does not ask which side you are, or which"
+info "function to run: both come from the permission you pick."
+info "Sample data for every function:   $SAMPLES_DEST"
+info "Expected answer for each sample:  README.md and SELF-TEST.md beside run.sh"
 echo
 info "To drive BOTH sides from this one host, give each shell its own root:"
 info "export JL_ROOT=\$HOME/julenny-workdir-acme (and -beta in the other shell)."

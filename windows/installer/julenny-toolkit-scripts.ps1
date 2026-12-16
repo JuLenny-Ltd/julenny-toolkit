@@ -61,7 +61,7 @@ $Dest = [Environment]::ExpandEnvironmentVariables($Dest)
 if (Test-Path -LiteralPath $Dest) {
     $existing = Get-ChildItem -LiteralPath $Dest -Force -ErrorAction SilentlyContinue
     if ($existing -and -not $Force) {
-        Fail "$Dest exists and is not empty.`nPass -Force to overwrite it, or choose a different folder."
+        Fail "$Dest exists and is not empty.`nPass -Force to replace it (the old copy is kept beside it), or choose a different folder."
     }
 }
 
@@ -86,10 +86,44 @@ if ([string]::IsNullOrWhiteSpace($Workdir)) {
 $Workdir = [Environment]::ExpandEnvironmentVariables($Workdir)
 $samplesDest = Join-Path $Workdir 'samples'
 
+# ---------- replacing an existing copy ----------
+# A non-empty destination (allowed only with -Force, which the installer always passes)
+# is replaced cleanly: the old copy is moved aside, then the new one is copied into an
+# empty folder. Copying over it left files that a newer version removed or renamed, and
+# they could still be run. Moved aside, not deleted, because the scripts are the user's
+# to edit. Twin of linux/julenny-toolkit-scripts.
+$oldCopy = ''
+if ((Test-Path -LiteralPath $Dest) -and (Get-ChildItem -LiteralPath $Dest -Force -ErrorAction SilentlyContinue)) {
+    # Work from clean absolute paths, not the text as typed: "foo\.." is foo's parent, and
+    # "foo\" would put the old copy at "foo\.old-...", inside the folder being moved.
+    # Relative paths resolve against PowerShell's location; GetFullPath alone would use
+    # the process folder, which can differ.
+    $full = {
+        param($p)
+        $abs = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($p)
+        [System.IO.Path]::GetFullPath($abs).TrimEnd('\')
+    }
+    $destFull = & $full $Dest
+    $homeFull = & $full ([Environment]::GetFolderPath('UserProfile'))
+    $workFull = & $full $Workdir
+    # Never move a folder that is more than a scripts copy.
+    if ($destFull -eq [System.IO.Path]::GetPathRoot($destFull).TrimEnd('\') -or $destFull -ieq $homeFull -or
+        $workFull -ieq $destFull -or $workFull.StartsWith("$destFull\", [StringComparison]::OrdinalIgnoreCase)) {
+        Fail "Not replacing ${Dest}: it is your home folder or holds the working folder.`nChoose a folder that holds only the scripts."
+    }
+    $Dest = $destFull
+    $oldCopy = "$Dest.old-$(Get-Date -Format 'yyyyMMdd-HHmmss')"
+    # Two runs in the same second would reuse the name, and Move-Item onto an existing
+    # folder moves the copy INSIDE it. Pick the next free name instead.
+    $base = $oldCopy; $n = 2
+    while (Test-Path -LiteralPath $oldCopy) { $oldCopy = "$base-$n"; $n++ }
+}
+
 # ---------- confirm ----------
 if (-not $Yes) {
     Write-Host ""
     Write-Host "  scripts:      $Dest"
+    if ($oldCopy) { Write-Host "  old copy:     moved to $oldCopy" }
     Write-Host "  sample data:  $samplesDest"
     Write-Host ""
     $ok = Read-Host "Proceed? [Y/n]"
@@ -101,6 +135,10 @@ if (-not $Yes) {
 # Copy everything, then drop what this machine cannot run. Pruning rather than
 # enumerating what to include means a newly added shared file is picked up
 # automatically instead of being silently left behind.
+if ($oldCopy) {
+    Move-Item -LiteralPath $Dest -Destination $oldCopy
+    Write-Info "Previous copy moved to $oldCopy. Delete it once you have kept any changes you made there."
+}
 if (-not (Test-Path -LiteralPath $Dest)) {
     New-Item -ItemType Directory -Force -Path $Dest | Out-Null
 }
@@ -131,6 +169,24 @@ Get-ChildItem -LiteralPath $Dest -Recurse -Filter *.sh -File |
 Get-ChildItem -LiteralPath $Dest -Recurse -Filter *.env -File |
     Remove-Item -Force -Confirm:$false
 
+# Record which toolkit these scripts came with. An upgrade replaces the toolkit but not
+# this copy, and run.ps1 compares the two at every start, so an out-of-date copy says so
+# instead of failing on an option the new toolkit no longer has. The installer puts the
+# CLI beside this helper; otherwise use the one on PATH.
+$cliExe = Join-Path $PSScriptRoot 'julenny-toolkit.exe'
+if (-not (Test-Path -LiteralPath $cliExe)) {
+    $onPath = Get-Command julenny-toolkit -ErrorAction SilentlyContinue
+    $cliExe = if ($onPath) { $onPath.Source } else { '' }
+}
+if ($cliExe) {
+    try {
+        $ver = ((& $cliExe --version 2>$null | Select-Object -First 1) -split '\s+')[-1]
+        if ($ver) {
+            [System.IO.File]::WriteAllText((Join-Path $Dest '.toolkit-version'), "$ver`r`n", (New-Object System.Text.UTF8Encoding($false)))
+        }
+    } catch { }
+}
+
 # ---------- place the sample data in the working folder ----------
 # Overwrite rather than skip. These are shipped fixtures, not the operator's own data,
 # and a stale one is the failure this move exists to prevent. The operator's own files
@@ -151,40 +207,19 @@ if (Test-Path -LiteralPath $samplesSrc) {
 Write-Host ""
 Write-Ok "Scripts installed to $Dest"
 
-# List what was actually copied, and give a command that can be pasted as-is.
-# A "<scenario>" placeholder is not a next step; the operator should not have to
-# go and work out what the options are.
-$scenarios = @(Get-ChildItem -LiteralPath $Dest -Directory |
-               Where-Object { $_.Name -ne '_core' -and $_.Name -ne 'samples' } |
-               Select-Object -ExpandProperty Name)
-
-Write-Host ""
-Write-Host "Scenarios available"
-foreach ($s in $scenarios) {
-    if ($s -eq 'joint-record-overlap') {
-        Write-Host "  $s   (simplest: exact whole-number answers)"
-    } else {
-        Write-Host "  $s"
-    }
-}
-
-# Prefer joint-record-overlap for the worked example: BFV, so the answer is an
-# exact integer the operator can check by hand.
-$first = 'joint-record-overlap'
-if (-not (Test-Path -LiteralPath (Join-Path $Dest $first))) {
-    if ($scenarios.Count -gt 0) { $first = $scenarios[0] } else { $first = '<scenario>' }
-}
-
+# A command that can be pasted as-is. The scripts are one set at the top of $Dest for
+# every function (the function comes from the permission picked), so there is no
+# per-function folder to change into. Twin of linux/julenny-toolkit-scripts.
 Write-Host ""
 Write-Host "To start"
-Write-Host "  cd `"$Dest\$first`""
+Write-Host "  cd `"$Dest`""
 Write-Host "  .\run.ps1"
 Write-Host ""
 Write-Info "run.ps1 is menu-driven and resumes wherever you left off. It waits when it"
-Write-Info "needs the other side to act. It does not ask which side you are: that comes"
-Write-Info "from the permission you pick."
-Write-Info "Each scenario's README.md gives its sample data and the expected answer, so"
-Write-Info "you can confirm the result is correct. $Dest\README.md has the full phase breakdown."
+Write-Info "needs the other side to act. It does not ask which side you are, or which"
+Write-Info "function to run: both come from the permission you pick."
+Write-Info "Sample data for every function:   $samplesDest"
+Write-Info "Expected answer for each sample:  README.md and SELF-TEST.md beside run.ps1"
 Write-Host ""
 Write-Info "To drive BOTH sides from this one host, give each shell its own working"
 Write-Info "folder (`$env:JL_ROOT); see README.md."

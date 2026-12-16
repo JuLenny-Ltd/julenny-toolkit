@@ -10,6 +10,7 @@
 #include <sstream>
 
 #include "crypto/ciphertext.h"
+#include "crypto/file_io.h"
 #include "crypto/keys.h"
 #include "psi/digest.h"
 #include "psi/size_class.h"
@@ -183,13 +184,13 @@ std::vector<Digest> read_digests(const fs::path& input, char separator, const st
     return digests;
 }
 
-// Writes through "<name>.partial" and renames it into place only once complete, so an encode that
-// fails part-way (out of memory, a full disk) never leaves a file that looks finished and could be
-// uploaded. `fill` streams the content into the open file.
+// Writes through "<name>.julenny-partial" and renames it into place only once complete, so an
+// encode that fails part-way (out of memory, a full disk) never leaves a file that looks finished
+// and could be uploaded. `fill` streams the content into the open file.
 template <typename Fill>
 void write_safely(const fs::path& path, std::ios::openmode mode, Fill fill) {
-    auto partial = path;
-    partial += ".partial";
+    crypto::detail::remove_stale_partials(path);
+    const auto partial = crypto::detail::partial_path(path);
     std::error_code ignored;
     {
         std::ofstream out(partial, mode | std::ios::trunc);

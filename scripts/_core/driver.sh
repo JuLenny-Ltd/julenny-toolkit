@@ -193,6 +193,22 @@ resolve_bundle_markers
 peer_did_bundle1() { peer_has_uploaded "$PEER_BUNDLE1_TYPE"; }
 peer_did_bundle2() { peer_has_uploaded "relin-round2"; }
 
+# -------- Do these scripts belong to the installed toolkit? --------
+# The scripts are copied out of the package into a folder the user owns, so an upgrade
+# replaces the toolkit but leaves this copy as it was, and an older copy can call
+# options the new toolkit no longer has. The helper that copies them records the toolkit
+# version they came with; a folder without that record is the source tree, not a copy.
+_scripts_root="$(dirname "$SCRIPT_DIR")"
+if [[ -f "$_scripts_root/.toolkit-version" ]]; then
+    _came_with="$(tr -d '\r\n ' < "$_scripts_root/.toolkit-version")"
+    _installed="$(julenny-toolkit --version 2>/dev/null | awk '{print $NF}' | tr -d '\r' || true)"
+    if [[ -n "$_came_with" && -n "$_installed" && "$_came_with" != "$_installed" ]]; then
+        warn "These scripts came with toolkit $_came_with, but toolkit $_installed is installed."
+        warn "Older scripts can call options the installed toolkit no longer has. Copy them again:"
+        warn "    julenny-toolkit-scripts --dest $_scripts_root --force"
+    fi
+fi
+
 # -------- Interactive front matter --------
 SESSION_EXISTS=false
 CURRENT_PERM=""
@@ -232,6 +248,13 @@ echo "============================================================"
 # shown on the current permission's line instead, where it is true for that permission.
 echo " JULENNY RUN: what would you like to do?"
 echo "============================================================"
+# Which platform and which working folder this run uses, before anything else. One copy
+# of the scripts can serve several working folders (one per platform), chosen by a saved
+# setting or JULENNY_WORKDIR, so the folder alone does not say which platform you are on.
+# The platform is the open collaboration's own; with none open yet it is the one a new
+# setup would use.
+echo " Platform:           ${JULENNY_API_BASE:-https://julenny.net}"
+echo " Working folder:     $JL_ROOT"
 if $SESSION_EXISTS; then
     if (( JL_SIDE_KNOWN )); then
         echo " Current permission: ${CURRENT_PERM:-?} (you: ${JL_OUR_LABEL}, ${JL_ROLE_LABEL})"

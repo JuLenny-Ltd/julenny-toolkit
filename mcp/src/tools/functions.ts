@@ -3,6 +3,7 @@ import { z } from 'zod';
 import { writeFile } from 'node:fs/promises';
 import { JulennyApiClient } from '../api-client.js';
 import { resolveInWorkdir } from './lib/paths.js';
+import { statedLimitSentence, statedValueLimit } from './lib/stated-limit.js';
 
 export function registerFunctionTools(server: McpServer, api: JulennyApiClient) {
   server.tool(
@@ -57,7 +58,32 @@ export function registerFunctionTools(server: McpServer, api: JulennyApiClient) 
       if (saveAs) {
         const out = resolveInWorkdir(saveAs);
         await writeFile(out, json);
-        return { content: [{ type: 'text' as const, text: JSON.stringify({ ok: true, savedTo: out, slug, version: v }, null, 2) }] };
+        // Saving is how agents fetch the definition (encrypt reads the file), so the reply
+        // carries what the flow needs from it: the keys to build and whose inputs are
+        // whose. Returning only the path left an agent unable to see which evaluation keys
+        // to build, although the server instructions tell it to read them from here.
+        // Nothing in it is secret; the full definition is in the file.
+        const def = (data ?? {}) as {
+          requiredEvalKeys?: unknown;
+          cryptoContextSpec?: unknown;
+          inputs?: Array<{ name?: unknown; role?: unknown; layout?: unknown }>;
+        };
+        return { content: [{ type: 'text' as const, text: JSON.stringify({
+          ok: true,
+          savedTo: out,
+          slug,
+          version: v,
+          requiredEvalKeys: def.requiredEvalKeys ?? [],
+          cryptoContextSpec: def.cryptoContextSpec ?? null,
+          // An input with a stated value limit carries the sentence to tell the user, in advance.
+          inputs: (def.inputs ?? []).map((i) => {
+            const limit = statedValueLimit(i);
+            return {
+              name: i.name, role: i.role, layout: i.layout ?? null,
+              ...(limit === null ? {} : { tellTheUser: statedLimitSentence(limit) }),
+            };
+          }),
+        }, null, 2) }] };
       }
       return { content: [{ type: 'text' as const, text: json }] };
     },

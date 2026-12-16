@@ -1,5 +1,6 @@
 #include "crypto/eval_keys.h"
 #include "crypto/context.h"
+#include "crypto/file_io.h"
 #include "internal.h"
 
 #include <cstring>
@@ -19,6 +20,19 @@ std::vector<std::byte> str_to_bytes(const std::string& s) {
     std::vector<std::byte> out(s.size());
     if (!s.empty()) std::memcpy(out.data(), s.data(), s.size());
     return out;
+}
+
+template <typename T>
+std::uint64_t save_to_file(const T& obj, const std::filesystem::path& path) {
+    detail::OutputFile out(path);
+    lbcrypto::Serial::Serialize(obj, out.stream(), lbcrypto::SerType::BINARY);
+    return out.commit();
+}
+
+template <typename T>
+void load_from_file(T& obj, const std::filesystem::path& path) {
+    detail::InputFile in(path);
+    lbcrypto::Serial::Deserialize(obj, in.stream(), lbcrypto::SerType::BINARY);
 }
 }  // namespace
 
@@ -47,6 +61,21 @@ EvalKey EvalKey::deserialize(const Context& /*ctx*/, std::span<const std::byte> 
     EvalKey out;
     out.impl_ = std::make_unique<Impl>();
     lbcrypto::Serial::Deserialize(out.impl_->key, ss, lbcrypto::SerType::BINARY);
+    if (!out.impl_->key) {
+        throw std::runtime_error("EvalKey deserialization produced a null key");
+    }
+    return out;
+}
+
+std::uint64_t EvalKey::save_file(const std::filesystem::path& path) const {
+    if (empty()) throw std::runtime_error("cannot serialize empty EvalKey");
+    return save_to_file(impl_->key, path);
+}
+
+EvalKey EvalKey::load_file(const Context& /*ctx*/, const std::filesystem::path& path) {
+    EvalKey out;
+    out.impl_ = std::make_unique<Impl>();
+    load_from_file(out.impl_->key, path);
     if (!out.impl_->key) {
         throw std::runtime_error("EvalKey deserialization produced a null key");
     }
@@ -84,6 +113,21 @@ SumKeyMap SumKeyMap::deserialize(const Context& /*ctx*/, std::span<const std::by
     return out;
 }
 
+std::uint64_t SumKeyMap::save_file(const std::filesystem::path& path) const {
+    if (empty()) throw std::runtime_error("cannot serialize empty SumKeyMap");
+    return save_to_file(impl_->keys, path);
+}
+
+SumKeyMap SumKeyMap::load_file(const Context& /*ctx*/, const std::filesystem::path& path) {
+    SumKeyMap out;
+    out.impl_ = std::make_unique<Impl>();
+    load_from_file(out.impl_->keys, path);
+    if (!out.impl_->keys || out.impl_->keys->empty()) {
+        throw std::runtime_error("SumKeyMap deserialization produced an empty map");
+    }
+    return out;
+}
+
 // ---------------- RotationKeyMap ----------------
 
 RotationKeyMap::RotationKeyMap() = default;
@@ -109,6 +153,21 @@ RotationKeyMap RotationKeyMap::deserialize(const Context& /*ctx*/, std::span<con
     RotationKeyMap out;
     out.impl_ = std::make_unique<Impl>();
     lbcrypto::Serial::Deserialize(out.impl_->keys, ss, lbcrypto::SerType::BINARY);
+    if (!out.impl_->keys || out.impl_->keys->empty()) {
+        throw std::runtime_error("RotationKeyMap deserialization produced an empty map");
+    }
+    return out;
+}
+
+std::uint64_t RotationKeyMap::save_file(const std::filesystem::path& path) const {
+    if (empty()) throw std::runtime_error("cannot serialize empty RotationKeyMap");
+    return save_to_file(impl_->keys, path);
+}
+
+RotationKeyMap RotationKeyMap::load_file(const Context& /*ctx*/, const std::filesystem::path& path) {
+    RotationKeyMap out;
+    out.impl_ = std::make_unique<Impl>();
+    load_from_file(out.impl_->keys, path);
     if (!out.impl_->keys || out.impl_->keys->empty()) {
         throw std::runtime_error("RotationKeyMap deserialization produced an empty map");
     }

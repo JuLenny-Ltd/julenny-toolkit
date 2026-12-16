@@ -2,6 +2,7 @@
 // with no /mcp and no /api suffix - this client appends /api/... itself.
 import { createReadStream } from 'node:fs';
 import { stat } from 'node:fs/promises';
+import { Transform, pipeline } from 'node:stream';
 
 const DEFAULT_BASE_URL = 'https://julenny.net';
 
@@ -170,26 +171,59 @@ export class JulennyApiClient {
    * also the size limit itself - the platform signs each link for exactly the bytes it was told to
    * expect, so a file that has changed on disk since the URL was minted fails here rather than
    * landing and being paid for.
+   *
+   * `onProgress`, when given, sees every chunk as it goes out, with the running byte count, so a
+   * caller can report progress and hash the file in the same single read. The chunks pass
+   * through a Transform rather than a 'data' listener on the file stream, which would compete
+   * with fetch for the stream's contents.
    */
   async putSignedUrlFromFile(
     absoluteUrl: string,
     filePath: string,
     contentType = 'application/octet-stream',
     contentLengthRange?: string,
+    onProgress?: (bytesDone: number, chunk: Buffer) => void,
   ): Promise<void> {
     const { size } = await stat(filePath);
-    const res = await fetch(absoluteUrl, {
-      method: 'PUT',
-      headers: {
-        'Content-Type': contentType,
-        'Content-Length': String(size),
-        ...(contentLengthRange ? { 'x-goog-content-length-range': contentLengthRange } : {}),
-      },
-      body: createReadStream(filePath) as unknown as BodyInit,
-      // Node/undici requires duplex:'half' when the body is a stream.
-      duplex: 'half',
-    } as RequestInit & { duplex: 'half' });
+    const file = createReadStream(filePath);
+    let body: NodeJS.ReadableStream = file;
+    let meter: Transform | undefined;
+    if (onProgress) {
+      let sent = 0;
+      meter = new Transform({
+        transform(chunk: Buffer, _enc, cb) {
+          sent += chunk.length;
+          onProgress(sent, chunk);
+          cb(null, chunk);
+        },
+      });
+      // pipeline() destroys the meter with the read error, so fetch sees the failure.
+      pipeline(file, meter, () => { /* errors reach fetch through the destroyed meter */ });
+      body = meter;
+    }
+    // A request that fails before fetch has read or cancelled the body (no network, a bad
+    // link) or that is refused leaves the streams open; close them so retries do not pile up
+    // open handles on gigabyte files.
+    const closeStreams = () => { meter?.destroy(); file.destroy(); };
+    let res: Response;
+    try {
+      res = await fetch(absoluteUrl, {
+        method: 'PUT',
+        headers: {
+          'Content-Type': contentType,
+          'Content-Length': String(size),
+          ...(contentLengthRange ? { 'x-goog-content-length-range': contentLengthRange } : {}),
+        },
+        body: body as unknown as BodyInit,
+        // Node/undici requires duplex:'half' when the body is a stream.
+        duplex: 'half',
+      } as RequestInit & { duplex: 'half' });
+    } catch (e) {
+      closeStreams();
+      throw e;
+    }
     if (!res.ok) {
+      closeStreams();
       // 403 or 400 on a bounded link is nearly always the size, not the credentials: say so, because
       // the status alone sends people to look at their API key. Object storage answers a body over
       // the signed range with 400, not 403.
